@@ -33,7 +33,7 @@ type Zip struct {
 	baseURL  string
 	token    string
 	apiKey   string
-	suffix   string
+	vault    bool
 	cl       *http.Client
 	// crcs, when non-nil, lets resumed downloads keep correct central
 	// directory checksums (see ziphttp.CRCResumer).
@@ -47,7 +47,7 @@ func (s *Zip) ContentType() string {
 	return "application/zip"
 }
 
-func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, suffix string, crcs *CRCStore) *Zip {
+func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault bool, crcs *CRCStore) *Zip {
 	return &Zip{
 		files:    files,
 		infoHash: infoHash,
@@ -55,14 +55,14 @@ func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL
 		baseURL:  baseURL,
 		token:    token,
 		apiKey:   apiKey,
-		suffix:   suffix,
+		vault:    vault,
 		cl:       cl,
 		crcs:     crcs,
 	}
 }
 
 func (s *Zip) url(path string) string {
-	return fileURL(s.baseURL, s.infoHash, path, s.suffix, s.token, s.apiKey)
+	return fileURL(s.baseURL, s.infoHash, path, s.vault, s.token, s.apiKey)
 }
 
 func (s *Zip) folderHeader(name string, modified time.Time) *ziphttp.FileHeader {

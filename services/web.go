@@ -314,11 +314,16 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	// rest-api puts ~v right before ~arch on a directory of a torrent Vault
+	// holds whole, and thp strips it from X-Origin-Path only: X-Path is
+	// X-Origin-Path + "~v". Then every file is read through the mod
+	// (fileURL). Equality of the raw headers, not a search: a "~v" in a
+	// directory's name never turns it on.
+	vault := r.Header.Get("X-Path") == r.Header.Get("X-Origin-Path")+"~v"
 	path := r.Header.Get("X-Origin-Path")
 	if path == "" {
 		path = "/"
 	}
-	suffix := ""
 	path = strings.TrimLeft(path, "/")
 	token := r.Header.Get("X-Token")
 	if token == "" && s.apiSecret != "" {
@@ -356,7 +361,7 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	name := filepath.Base(r.URL.Path)
 	format := archiveFormat(name)
-	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d", infoHash, path, name, len(selected))
+	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d vault=%t", infoHash, path, name, len(selected), vault)
 
 	// From here the request is an archive attempt and is accounted
 	// for: the gauge spans the store lookup and Size as well, since
@@ -387,11 +392,11 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var z Archive
 	if format == formatTar {
-		t := NewTar(s.cl, files, infoHash, path, baseURL, token, apiKey, suffix)
+		t := NewTar(s.cl, files, infoHash, path, baseURL, token, apiKey, vault)
 		t.SetPrefetch(s.prefetch)
 		z = t
 	} else {
-		zp := NewZip(s.cl, files, infoHash, path, baseURL, token, apiKey, suffix, s.crcs)
+		zp := NewZip(s.cl, files, infoHash, path, baseURL, token, apiKey, vault, s.crcs)
 		zp.SetPrefetch(s.prefetch)
 		z = zp
 	}

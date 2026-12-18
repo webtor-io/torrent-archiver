@@ -93,7 +93,15 @@ func matchesAny(path string, selected []string, prefixes []string) bool {
 }
 
 // fileURL builds the authorized proxy URL a writer fetches file content from.
-func fileURL(baseURL string, infoHash string, path string, suffix string, token string, apiKey string) string {
+// With vault (rest-api's ~v~arch, see ServeHTTP) the file is read through
+// thp's ~v mod, named after it by its base name as rest-api names a file's
+// ~v. A path with "~" is read without it, as rest-api leaves such a file
+// without ~v: thp takes a "~x" segment for a mod.
+func fileURL(baseURL string, infoHash string, path string, vault bool, token string, apiKey string) string {
+	suffix := ""
+	if vault && !strings.Contains(path, "~") {
+		suffix = "~v/" + url.PathEscape(path[strings.LastIndex(path, "/")+1:])
+	}
 	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + suffix + "?download=true&token=" + token + "&api-key=" + apiKey
 }
 

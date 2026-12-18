@@ -14,6 +14,14 @@ value-as-folder are included. The selection participates in the `ETag`, a
 selection matching no files yields `404`, and more than 1024 values yield
 `400`.
 
+For a directory of a torrent Vault holds whole, rest-api puts thp's `~v` mod
+right before `~arch` (`/<id>/<dir>~v~arch/<name>.zip`). thp strips `~v` from
+`X-Origin-Path` only, so `X-Path` is exactly `X-Origin-Path` + `~v`; then every
+file is read through the mod, at `<file URL>~v/<base name>`, and Vault decides
+per file whether its copy or the torrent answers. A file whose path holds `~`
+is read without `~v`, as rest-api reads such a file. Any other header pair
+(a `~` in a directory's name included) reads as before.
+
 ## Streaming behaviour
 
 The archive is a strictly sequential stream, but upstream reads are not: while

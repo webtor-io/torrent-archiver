@@ -24,7 +24,7 @@ type Tar struct {
 	baseURL  string
 	token    string
 	apiKey   string
-	suffix   string
+	vault    bool
 	cl       *http.Client
 	// prefetch, when enabled, reads upcoming small files ahead of the
 	// stream (see Prefetcher); zero value = off.
@@ -34,7 +34,7 @@ type Tar struct {
 // SetPrefetch enables read-ahead of upcoming small files for Write.
 func (s *Tar) SetPrefetch(cfg PrefetchConfig) { s.prefetch = cfg }
 
-func NewTar(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, suffix string) *Tar {
+func NewTar(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault bool) *Tar {
 	return &Tar{
 		files:    files,
 		infoHash: infoHash,
@@ -42,7 +42,7 @@ func NewTar(cl *http.Client, files []file, infoHash string, path string, baseURL
 		baseURL:  baseURL,
 		token:    token,
 		apiKey:   apiKey,
-		suffix:   suffix,
+		vault:    vault,
 		cl:       cl,
 	}
 }
@@ -64,7 +64,7 @@ func (s *Tar) header(f file, withURL bool) *tarhttp.FileHeader {
 }
 
 func (s *Tar) url(path string) string {
-	return fileURL(s.baseURL, s.infoHash, path, s.suffix, s.token, s.apiKey)
+	return fileURL(s.baseURL, s.infoHash, path, s.vault, s.token, s.apiKey)
 }
 
 // write runs the shared folder walk + per-file emission; withURL toggles
