@@ -20,7 +20,18 @@ right before `~arch` (`/<id>/<dir>~v~arch/<name>.zip`). thp strips `~v` from
 file is read through the mod, at `<file URL>~v/<base name>`, and Vault decides
 per file whether its copy or the torrent answers. A file whose path holds `~`
 is read without `~v`, as rest-api reads such a file. Any other header pair
-(a `~` in a directory's name included) reads as before.
+reads as before, a `~v` inside the directory's path included; a directory
+whose own name ends with `~v` is not, as thp parses `/<id>/D~v~arch/...` to
+the same pair as `D`'s `~v~arch`.
+
+When Vault does not answer with its copy (no copy, or its database fails),
+the mod sends the read back to thp, which fetches it from itself as an
+external request: each file then takes a session-limiter slot and its bytes
+come out of the viewer's bucket, which the archive's own response also
+drains. thp allows five big files at once per torrent and session (a file of
+a size it has not seen yet counts as big, prefetched ones included); a read
+past that gets `429` and the archive breaks off mid-stream. Reads without
+`~v` are internal and not limited.
 
 ## Streaming behaviour
 

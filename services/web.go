@@ -317,8 +317,11 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// rest-api puts ~v right before ~arch on a directory of a torrent Vault
 	// holds whole, and thp strips it from X-Origin-Path only: X-Path is
 	// X-Origin-Path + "~v". Then every file is read through the mod
-	// (fileURL). Equality of the raw headers, not a search: a "~v" in a
-	// directory's name never turns it on.
+	// (fileURL). Equality of the raw headers, not a search: a "~v" inside
+	// the directory's path does not turn it on. A directory whose own name
+	// ends with "~v" does: thp parses /<id>/T~v~arch/... to the same pair as
+	// T's ~v~arch (and archives T, its X-Origin-Path), so the two cannot be
+	// told apart here.
 	vault := r.Header.Get("X-Path") == r.Header.Get("X-Origin-Path")+"~v"
 	path := r.Header.Get("X-Origin-Path")
 	if path == "" {

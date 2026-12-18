@@ -41,9 +41,14 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 		{"one level: /<id>/T~v~arch", "/T~v", "/T", vault},
 		{"nested, space % #: /<id>/T/d%20%231%25~v~arch", "/T/d #1%~v", "/T/d #1%", vault[1:2]},
 		{"today: /<id>/T~arch", "/T", "/T", plain},
-		// Directory "T~v/d" without ~v: thp strips "~v/d" too. Not this
-		// archive's mod, though X-Path holds "~v" and ends with it.
-		{"~v in a directory name: /<id>/T~v/d~v~arch", "/T~v/d~v", "/T", plain},
+		// Directory "T~v/d~v", which rest-api leaves without ~v: thp strips
+		// "~v/d~v" from X-Origin-Path. Not this archive's mod, though X-Path
+		// holds "~v" and ends with it.
+		{"~v inside a directory path: /<id>/T~v/d~v~arch", "/T~v/d~v", "/T", plain},
+		// Directory "T~v", which rest-api leaves without ~v: thp's parse
+		// loses the difference, the pair is the one of /<id>/T~v~arch, and
+		// the archive reads through the mod (of "T", thp's X-Origin-Path).
+		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "/T~v", "/T", vault},
 		// Raw headers: X-Origin-Path defaults to "/" only afterwards.
 		{"no X-Origin-Path", "/~v", absent, plain},
 		{"no thp headers", absent, absent, plain},
