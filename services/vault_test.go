@@ -32,6 +32,7 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 		"T/S/E/F/f-400",
 		"T/S/q~r/n-15",
 	)
+	single := filesNamed("s-70")
 	const q = "?download=true&token=tok&api-key=k"
 	// The URL of each of files, in their order.
 	plain := []string{
@@ -65,34 +66,40 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 		// paths is the ?paths= selection as rest-api passes it: sorted,
 		// torrent-rooted, no leading slash.
 		paths []string
+		// files is the torrent's, files when nil.
+		files fixedFiles
 	}{
-		{"root: /<id>/~v~arch", "/~v", "/", vault, nil},
-		{"one level: /<id>/T~v~arch", "/T~v", "/T", vault, nil},
-		{"nested, space % #: /<id>/T/d%20%231%25~v~arch", "/T/d #1%~v", "/T/d #1%", of(vault, 1), nil},
-		{"today: /<id>/T~arch", "/T", "/T", plain, nil},
+		{"root: /<id>/~v~arch", "/~v", "/", vault, nil, nil},
+		{"one level: /<id>/T~v~arch", "/T~v", "/T", vault, nil, nil},
+		{"nested, space % #: /<id>/T/d%20%231%25~v~arch", "/T/d #1%~v", "/T/d #1%", of(vault, 1), nil, nil},
+		{"today: /<id>/T~arch", "/T", "/T", plain, nil, nil},
 		// Directory "T~v/d~v", which rest-api leaves without ~v: thp strips
 		// "~v/d~v" from X-Origin-Path. Not this archive's mod, though X-Path
 		// holds "~v" and ends with it.
-		{"~v inside a directory path: /<id>/T~v/d~v~arch", "/T~v/d~v", "/T", plain, nil},
+		{"~v inside a directory path: /<id>/T~v/d~v~arch", "/T~v/d~v", "/T", plain, nil, nil},
 		// Directory "T~v", which rest-api leaves without ~v: thp's parse
 		// loses the difference, the pair is the one of /<id>/T~v~arch, and
 		// the archive reads through the mod (of "T", thp's X-Origin-Path).
-		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "/T~v", "/T", vault, nil},
+		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "/T~v", "/T", vault, nil, nil},
 		// Raw headers: X-Origin-Path defaults to "/" only afterwards.
-		{"no X-Origin-Path", "/~v", absent, plain, nil},
-		{"no thp headers", absent, absent, plain, nil},
+		{"no X-Origin-Path", "/~v", absent, plain, nil, nil},
+		{"no thp headers", absent, absent, plain, nil, nil},
 		// Subfolders: a file is named by its torrent path, not the
 		// archive's, at any depth; under "q~r" it goes without ~v.
-		{"two levels, with a subfolder: /<id>/T/S/E~v~arch", "/T/S/E~v", "/T/S/E", of(vault, 4, 5), nil},
-		{"three levels: /<id>/T/S/E/F~v~arch", "/T/S/E/F~v", "/T/S/E/F", of(vault, 5), nil},
-		{"folder of folders: /<id>/T/S~v~arch", "/T/S~v", "/T/S", of(vault, 3, 4, 5, 6), nil},
+		{"two levels, with a subfolder: /<id>/T/S/E~v~arch", "/T/S/E~v", "/T/S/E", of(vault, 4, 5), nil, nil},
+		{"three levels: /<id>/T/S/E/F~v~arch", "/T/S/E/F~v", "/T/S/E/F", of(vault, 5), nil, nil},
+		{"folder of folders: /<id>/T/S~v~arch", "/T/S~v", "/T/S", of(vault, 3, 4, 5, 6), nil, nil},
 		// A selection narrows the files, the archive's mod stays.
-		{"selection at the root: /<id>/~v~arch?paths=", "/~v", "/", of(vault, 0, 5), []string{"T/S/E/F/f-400", "T/a-100"}},
-		{"selection in a subfolder: /<id>/T/S~v~arch?paths=", "/T/S~v", "/T/S", of(vault, 3, 4), []string{"T/S/E/h-60", "T/S/g-50"}},
-		{"selected folder, its whole subtree", "/T~v", "/T", of(vault, 4, 5), []string{"T/S/E"}},
-		{"selected folder and files", "/T~v", "/T", of(vault, 0, 1, 4, 5), []string{"T/S/E", "T/a-100", "T/d #1%/c #%-30"}},
-		{"selected file and folder with ~", "/T~v", "/T", of(vault, 2, 3, 6), []string{"T/S/g-50", "T/S/q~r", "T/x~y-20"}},
-		{"selection today: /<id>/T~arch?paths=", "/T", "/T", of(plain, 0, 4, 5), []string{"T/S/E", "T/a-100"}},
+		{"selection at the root: /<id>/~v~arch?paths=", "/~v", "/", of(vault, 0, 5), []string{"T/S/E/F/f-400", "T/a-100"}, nil},
+		{"selection in a subfolder: /<id>/T/S~v~arch?paths=", "/T/S~v", "/T/S", of(vault, 3, 4), []string{"T/S/E/h-60", "T/S/g-50"}, nil},
+		{"selected folder, its whole subtree", "/T~v", "/T", of(vault, 4, 5), []string{"T/S/E"}, nil},
+		{"selected folder and files", "/T~v", "/T", of(vault, 0, 1, 4, 5), []string{"T/S/E", "T/a-100", "T/d #1%/c #%-30"}, nil},
+		{"selected file and folder with ~", "/T~v", "/T", of(vault, 2, 3, 6), []string{"T/S/g-50", "T/S/q~r", "T/x~y-20"}, nil},
+		{"selection today: /<id>/T~arch?paths=", "/T", "/T", of(plain, 0, 4, 5), []string{"T/S/E", "T/a-100"}, nil},
+		// A single-file torrent: its only file has no "/", and is its own
+		// base name.
+		{"single-file torrent: /<id>/~v~arch", "/~v", "/", []string{"/deadbeef/s-70~v/s-70" + q}, nil, single},
+		{"single-file torrent today: /<id>/~arch", "/", "/", []string{"/deadbeef/s-70" + q}, nil, single},
 	}
 	for _, format := range []string{formatZip, formatTar} {
 		for _, c := range cases {
@@ -116,7 +123,11 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 					mu.Lock()
 					seen = nil
 					mu.Unlock()
-					web := newTestWeb(&upstream{srv: rec}, files)
+					fs := files
+					if c.files != nil {
+						fs = c.files
+					}
+					web := newTestWeb(&upstream{srv: rec}, fs)
 					web.prefetch = prefetch
 					r := archiveRequest(context.Background(), "x."+format+"?"+query)
 					r.Header.Set("X-Token", "tok")
