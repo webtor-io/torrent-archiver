@@ -43,7 +43,9 @@ func asThp(h http.Handler) http.Handler {
 // with v in ARCHIVE_SOURCE_MODS the archiver then reads each file at its
 // usual URL with "~v" right before "?"; a file whose path has "~" is read
 // plainly. The header pairs are what thp e078c5d sends for each URL
-// (url_parser.go:201-219, web.go:693-694). Every read goes through the
+// (url_parser.go:196-219, web.go:693-694), but for those marked synthetic:
+// thp always sends both, X-Origin-Path being X-Path less every trailing mod
+// it knows ("a" here is a mod, as asThp knows it). Every read goes through the
 // mods: the HEAD probe, prefetch, and every Range window, in both formats,
 // for every file at every depth and under a ?paths= selection; the
 // archive's bytes, Content-Length and ETag are those of the same archive
@@ -109,10 +111,11 @@ func TestHandler_SourceMods(t *testing.T) {
 		// the archive reads through the mod (of "T", thp's X-Origin-Path).
 		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "v", "/T~v", "/T", modded, nil, nil},
 		// Raw headers: X-Origin-Path defaults to "/" only afterwards.
-		{"no X-Origin-Path", "v", "/~v", absent, plain, nil, nil},
-		{"no thp headers", "v", absent, absent, plain, nil, nil},
-		{"X-Origin-Path a prefix of the name: /T2~v, /T", "v", "/T2~v", "/T", plain, nil, nil},
-		{"X-Path not under X-Origin-Path: ~v, /T", "v", "~v", "/T", plain, nil, nil},
+		{"synthetic: no X-Origin-Path", "v", "/~v", absent, plain, nil, nil},
+		{"synthetic: no X-Origin-Path, X-Path ~v", "v", "~v", absent, plain, nil, nil},
+		{"synthetic: no thp headers", "v", absent, absent, plain, nil, nil},
+		{"synthetic: X-Origin-Path a prefix of the name: /T2~v, /T", "v", "/T2~v", "/T", plain, nil, nil},
+		{"synthetic: X-Path not under X-Origin-Path: ~v, /T", "v", "~v", "/T", plain, nil, nil},
 		// The allowlist: every mod listed, or none passed.
 		{"ARCHIVE_SOURCE_MODS empty", "", "/T~v", "/T", plain, nil, nil},
 		{"unlisted: /<id>/T~hls~arch", "v", "/T~hls", "/T", plain, nil, nil},
@@ -120,7 +123,10 @@ func TestHandler_SourceMods(t *testing.T) {
 		{"one unlisted, first: ~hls~v", "v", "/T~hls~v", "/T", plain, nil, nil},
 		{"extra: ~v:1", "v", "/T~v:1", "/T", plain, nil, nil},
 		{"mod path: ~v/x", "v", "/T~v/x", "/T", plain, nil, nil},
-		{"empty name: ~~v", "v", "/T~~v", "/T", plain, nil, nil},
+		{"synthetic: empty name: ~~v", "v", "/T~~v", "/T", plain, nil, nil},
+		// The same URL as thp parses it: "~" is no mod, X-Origin-Path keeps it,
+		// and every file under it has "~" in its path.
+		{"empty name: /<id>/T~~v~arch", "v", "/T~~v", "/T~", []string{"/deadbeef/T~%2Fa-100" + q}, nil, filesNamed("T~/a-100")},
 		{"two listed, in order: ~a~v", "a,v", "/T~a~v", "/T",
 			[]string{"/deadbeef/T%2Fa-100~a~v" + q, "/deadbeef/T%2Fx~y-20" + q}, []string{"T/a-100", "T/x~y-20"}, nil},
 		// Subfolders: a file is named by its torrent path, not the
@@ -239,6 +245,23 @@ func TestParseSourceMods(t *testing.T) {
 	for _, v := range []string{"v:1", "v/x", "~v", "v,", ",v", "v,,a", " v", "V", "v?x", "v%7E"} {
 		if got, err := parseSourceMods(v); err == nil {
 			t.Errorf("parseSourceMods(%q) = %q, want an error", v, got)
+		}
+	}
+}
+
+// The request's mods, which its log line names, are only those its reads go
+// through: none without X-Origin-Path, nor under one holding "~", whose
+// every file has "~" in its path.
+func TestRequestMods(t *testing.T) {
+	for _, c := range []struct{ xPath, xOrigin, want string }{
+		{"/T~v", "/T", "~v"},
+		{"/~v", "/", "~v"},
+		{"~v", "", ""},
+		{"/T~~v", "/T~", ""},
+		{"/T~zz~v", "/T~zz", ""},
+	} {
+		if got := requestMods(c.xPath, c.xOrigin, []string{"v"}); got != c.want {
+			t.Errorf("requestMods(%q, %q) = %q, want %q", c.xPath, c.xOrigin, got, c.want)
 		}
 	}
 }

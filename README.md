@@ -31,7 +31,8 @@ session limiter.
 With mods, each file is read at its usual URL with the mods right before `?`
 (`<file URL path>~a~b?download=...`): thp hands the read to the last mod with
 the path `/`. A file whose path holds `~` is read without them, as thp would
-take `~x` in it for a mod. A `~<name>` inside the directory's path is no mod
+take `~x` in it for a mod, and so a directory whose `X-Origin-Path` holds `~`
+has no mods at all. A `~<name>` inside the directory's path is no mod
 here; a directory whose own name ends with one is, as thp parses
 `/<id>/D~v~arch/...` to the same pair as `D`'s `~v~arch`.
 

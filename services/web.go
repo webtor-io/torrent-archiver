@@ -115,7 +115,15 @@ func parseSourceMods(v string) ([]string, error) {
 // end of X-Path), but a directory whose own name ends with one is: thp
 // parses /<id>/D~v~arch/... to the same pair as D's ~v~arch (and archives
 // D, its X-Origin-Path), so the two cannot be told apart.
+//
+// An X-Origin-Path with "~" has none either: every file under it has "~" in
+// its path and is read plainly (sourceMods.url), so the request's log line
+// would name mods no read goes through. thp parses /<id>/T~~v~arch to
+// "/T~~v", "/T~".
 func requestMods(xPath, xOrigin string, allowed []string) string {
+	if xOrigin == "" || strings.Contains(xOrigin, "~") {
+		return ""
+	}
 	rest, ok := strings.CutPrefix(xPath, xOrigin)
 	names := strings.Split(rest, "~")
 	if !ok || names[0] != "" {
