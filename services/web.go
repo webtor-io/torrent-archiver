@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -110,9 +111,10 @@ const (
 	refusalCap = 1000
 )
 
-// probeTimeout caps the silence the probe adds before the status line.
-// Past it the archive starts as it did before there was a probe. A var for
-// the test.
+// probeTimeout caps the silence each of the probe's reads adds before the
+// status line: one read, or with vault a read through ~v that failed and
+// its plain retry, up to twice it. Past it the archive starts as it did
+// before there was a probe. A var for the test.
 var probeTimeout = 5 * time.Second
 
 // refusedStatuses are upstream answers a retry does not change.
@@ -163,9 +165,7 @@ func (s *Web) refusal(ctx context.Context, z Archive, vault *vaultReads, begin, 
 // for the swarm. Off the request's context: concurrent requests for the
 // same URL share it, and the one that started it may leave first.
 func (s *Web) probe(vault *vaultReads, fr *firstRead) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-	body, err := vault.wrap(fetch.HTTP{Client: s.cl, Method: http.MethodHead}).Fetch(ctx, fr.url, fr.begin, fr.end)
+	body, err := vault.wrap(probeHEAD{s.cl}).Fetch(context.Background(), fr.url, fr.begin, fr.end)
 	if err == nil {
 		_ = body.Close()
 		refusalProbes.WithLabelValues(probeOK).Inc()
@@ -177,14 +177,26 @@ func (s *Web) probe(vault *vaultReads, fr *firstRead) (int, error) {
 		log.WithError(err).Info("upstream refuses the archive's first file, refusing the archive")
 		return fe.Status, nil
 	}
-	// ctx is the probe's own: only its timeout ends it.
+	// Off the request's context, only a read's own timeout ends it.
 	outcome := probeError
-	if ctx.Err() != nil {
+	if errors.Is(err, context.DeadlineExceeded) {
 		outcome = probeTimedOut
 	}
 	refusalProbes.WithLabelValues(outcome).Inc()
 	log.WithError(err).WithField("outcome", outcome).Warn("refusal probe failed, starting the archive unprobed")
 	return 0, err
+}
+
+// probeHEAD is the probe's read: a HEAD with probeTimeout of its own, so a
+// read through ~v that fails late (thp's limiter holds its 429 for seconds)
+// or not at all leaves its plain retry, which then decides, a whole one.
+type probeHEAD struct{ cl *http.Client }
+
+func (p probeHEAD) Fetch(ctx context.Context, url string, begin, end int64) (io.ReadCloser, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	// The probe closes the body unread.
+	defer cancel()
+	return fetch.HTTP{Client: p.cl, Method: http.MethodHead}.Fetch(ctx, url, begin, end)
 }
 
 // maxSelectedPaths bounds the ?paths= selection; a checked folder covers
