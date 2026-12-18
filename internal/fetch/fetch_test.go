@@ -18,8 +18,16 @@ func TestFetchErrorsCarryNoSecrets(t *testing.T) {
 	url := srv.URL + "/hash/file?download=true&token=SECRET-TOKEN&api-key=SECRET-KEY"
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	for name, ctx := range map[string]context.Context{"bad status": context.Background(), "client gone": canceled} {
-		_, err := HTTP{Client: srv.Client()}.Fetch(ctx, url, 0, -1)
+	for name, c := range map[string]struct {
+		ctx context.Context
+		url string
+	}{
+		"bad status":  {context.Background(), url},
+		"client gone": {canceled, url},
+		// A tab passes as a header value (X-Token), not as a URL byte.
+		"unparsable": {context.Background(), url + "\t"},
+	} {
+		_, err := HTTP{Client: srv.Client()}.Fetch(c.ctx, c.url, 0, -1)
 		if err == nil {
 			t.Fatalf("%s: no error", name)
 		}
