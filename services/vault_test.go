@@ -3,13 +3,19 @@ package services
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // rest-api exports a directory of a torrent Vault holds whole as
@@ -180,5 +186,268 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// modUpstream stands in for thp with the ~v mod in front of plain: a read
+// through ~v is answered as fail says for its method (a status, -1 to drop
+// the connection, 0 to let plain answer), every other read by plain. reqs
+// logs every request and failed each failed ~v read once (a transport retry
+// repeats it), as "METHOD URI Range".
+type modUpstream struct {
+	srv    *httptest.Server
+	mu     sync.Mutex
+	reqs   []string
+	failed []string
+}
+
+func newModUpstream(plain http.Handler, fail func(method string) int) *modUpstream {
+	u := &modUpstream{}
+	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := r.Method + " " + r.RequestURI + " " + r.Header.Get("Range")
+		code := 0
+		if strings.Contains(r.RequestURI, "~v/") {
+			code = fail(r.Method)
+		}
+		u.mu.Lock()
+		u.reqs = append(u.reqs, req)
+		if code != 0 && !slices.Contains(u.failed, req) {
+			u.failed = append(u.failed, req)
+		}
+		u.mu.Unlock()
+		switch {
+		case code > 0:
+			w.WriteHeader(code)
+		case code < 0:
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+		default:
+			plain.ServeHTTP(w, r)
+		}
+	}))
+	return u
+}
+
+func (u *modUpstream) take() (reqs, failed []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	reqs, failed = u.reqs, u.failed
+	u.reqs, u.failed = nil, nil
+	return reqs, failed
+}
+
+// logHook records the standard logger's entries until the test ends.
+func logHook(t *testing.T) *logtest.Hook {
+	old := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(old) })
+	return logtest.NewGlobal()
+}
+
+func warnings(h *logtest.Hook) (w []*log.Entry) {
+	for _, e := range h.AllEntries() {
+		if e.Level == log.WarnLevel {
+			w = append(w, e)
+		}
+	}
+	return w
+}
+
+func fallbacks(label string) float64 {
+	return testutil.ToFloat64(vaultFallbacks.WithLabelValues(label))
+}
+
+// When the mod does not answer with Vault's copy, thp reads the file from
+// itself as an external caller, and its session limiter answers the
+// archive's sixth big file with 429. A read through ~v that fails before
+// its first byte is made again without ~v, on the seeder as an archive
+// without ~v reads it, and so is every read of the request after it: the
+// probe's, the CRC gap's, prefetches and live reads alike. The archive is
+// the one read without ~v; each fallback is one warning with the status
+// alone, and one count.
+func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
+	files := filesNamed("T/a-100", "T/x~y-20", "T/b-50", "T/S/c-60", "T/d-30", "T/e-40")
+	const depth = 3
+	cases := []struct {
+		name string
+		fail map[string]int // by method, see modUpstream
+		// label is the count's, status the warning's.
+		label, status string
+	}{
+		{"GET 429", map[string]int{http.MethodGet: 429}, "4xx", "429"},
+		{"GET 404", map[string]int{http.MethodGet: 404}, "4xx", "404"},
+		{"GET 502", map[string]int{http.MethodGet: 502}, "5xx", "502"},
+		{"GET dropped", map[string]int{http.MethodGet: -1}, "error", "error"},
+		{"HEAD and GET 429", map[string]int{http.MethodHead: 429, http.MethodGet: 429}, "4xx", "429"},
+		// The plain probe decides: the archive is served, not refused with
+		// the mod's 403.
+		{"HEAD and GET 403", map[string]int{http.MethodHead: 403, http.MethodGet: 403}, "4xx", "403"},
+	}
+	hook := logHook(t)
+	for _, format := range []string{formatZip, formatTar} {
+		for _, c := range cases {
+			t.Run(format+"/"+c.name, func(t *testing.T) {
+				plain := newUpstream(0)
+				defer plain.srv.Close()
+				u := newModUpstream(plain.srv.Config.Handler, func(m string) int { return c.fail[m] })
+				defer u.srv.Close()
+				get := func(xPath, rng string, pf PrefetchConfig) *httptest.ResponseRecorder {
+					t.Helper()
+					web := newTestWeb(&upstream{srv: u.srv}, files)
+					web.prefetch = pf
+					r := archiveRequest(context.Background(), "x."+format)
+					r.Header.Set("X-Token", "tok")
+					r.Header.Set("X-Path", xPath)
+					r.Header.Set("X-Origin-Path", "/T")
+					if rng != "" {
+						r.Header.Set("Range", rng)
+					}
+					w := httptest.NewRecorder()
+					web.ServeHTTP(w, r)
+					return w
+				}
+				for _, rng := range []string{"", "bytes=150-", "bytes=600-1100", "bytes=-40"} {
+					for _, pf := range []PrefetchConfig{{}, {Depth: depth, MaxFile: 2000, Budget: 1 << 20}} {
+						if pf.Depth > 0 && rng == "bytes=600-1100" {
+							// Prefetches past a window's end outlive the
+							// request here (a recorder's context is never
+							// canceled) and race the counts below. A window
+							// to the archive's end waits for each it starts.
+							continue
+						}
+						twin := get("/T", rng, pf)
+						u.take()
+						hook.Reset()
+						counted := fallbacks(c.label)
+						w := get("/T~v", rng, pf)
+						reqs, failed := u.take()
+						at := fmt.Sprintf("range %q prefetch %d", rng, pf.Depth)
+
+						if w.Code != twin.Code || (w.Code != http.StatusOK && w.Code != http.StatusPartialContent) {
+							t.Fatalf("%s: status %d, without ~v %d", at, w.Code, twin.Code)
+						}
+						if !bytes.Equal(w.Body.Bytes(), twin.Body.Bytes()) {
+							t.Errorf("%s: the archive differs from the one read without ~v", at)
+						}
+						for _, h := range []string{"Content-Length", "Content-Range", "Etag"} {
+							if w.Header().Get(h) != twin.Header().Get(h) {
+								t.Errorf("%s: %s %q, without ~v %q", at, h, w.Header().Get(h), twin.Header().Get(h))
+							}
+						}
+						if rng == "" && len(failed) == 0 {
+							t.Fatalf("%s: no read failed through ~v, the fixture is not exercised (upstream saw %q)", at, reqs)
+						}
+						if got := fallbacks(c.label) - counted; got != float64(len(failed)) {
+							t.Errorf("%s: vault_fallbacks_total{%s} +%v, want +%d (%q)", at, c.label, got, len(failed), failed)
+						}
+						warns := warnings(hook)
+						if len(warns) != len(failed) {
+							t.Errorf("%s: %d warnings for %d fallbacks", at, len(warns), len(failed))
+						}
+						for _, e := range warns {
+							if len(e.Data) != 1 || e.Data["status"] != c.status || strings.ContainsAny(e.Message, "/?") {
+								t.Errorf("%s: warning %q %v, want the status %s and nothing else", at, e.Message, e.Data, c.status)
+							}
+						}
+						// Sticky: past the first failure, a read goes plain
+						// at once. Live reads are sequential; only the
+						// prefetches started before it may still go through
+						// ~v.
+						if pf.Depth == 0 {
+							first := slices.IndexFunc(reqs, func(r string) bool { return slices.Contains(failed, r) })
+							for _, r := range reqs[max(first, 0):] {
+								if strings.Contains(r, "~v/") && !slices.Contains(failed, r) {
+									t.Errorf("%s: %q went through ~v after %q failed", at, r, reqs[first])
+								}
+							}
+						} else if len(failed) > 1+depth {
+							t.Errorf("%s: %d reads failed through ~v, want at most the live one and %d prefetches: %q", at, len(failed), depth, failed)
+						}
+						if slices.ContainsFunc(failed, func(r string) bool { return strings.HasPrefix(r, http.MethodHead) }) &&
+							slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, http.MethodGet) && strings.Contains(r, "~v/") }) {
+							t.Errorf("%s: the probe fell back, and a GET still went through ~v: %q", at, reqs)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// The probe's refusal is the plain read's when the read through ~v fails:
+// the mod's 429 is no refusal, the seeder's 403 is.
+func TestHandler_VaultProbeFallbackRefuses(t *testing.T) {
+	plain := newStatusUpstream(http.StatusForbidden, 0)
+	defer plain.srv.Close()
+	u := newModUpstream(plain.srv.Config.Handler, func(string) int { return http.StatusTooManyRequests })
+	defer u.srv.Close()
+	for _, format := range []string{formatZip, formatTar} {
+		refused, counted := refusedCount(http.StatusForbidden), fallbacks("4xx")
+		r := archiveRequest(context.Background(), "x."+format)
+		r.Header.Set("X-Path", "/T~v")
+		r.Header.Set("X-Origin-Path", "/T")
+		w := httptest.NewRecorder()
+		newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100", "T/b-50")).ServeHTTP(w, r)
+		reqs, _ := u.take()
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s: status %d, want the seeder's 403 (upstream saw %q)", format, w.Code, reqs)
+		}
+		if len(reqs) != 2 || !strings.HasPrefix(reqs[0], "HEAD /deadbeef/T%2Fa-100~v/a-100?") || !strings.HasPrefix(reqs[1], "HEAD /deadbeef/T%2Fa-100?") {
+			t.Errorf("%s: upstream saw %q, want the probe through ~v, then plain, and nothing else", format, reqs)
+		}
+		if got := refusedCount(http.StatusForbidden) - refused; got != 1 {
+			t.Errorf("%s: archives_refused_total{403} +%v, want +1", format, got)
+		}
+		if got := fallbacks("4xx") - counted; got != 1 {
+			t.Errorf("%s: vault_fallbacks_total{4xx} +%v, want +1", format, got)
+		}
+	}
+}
+
+// A read cut by the client leaving is not Vault's failure: it is neither
+// retried nor counted.
+func TestHandler_VaultClientGoneIsNoFallback(t *testing.T) {
+	plain := newUpstream(0)
+	defer plain.srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	u := newModUpstream(plain.srv.Config.Handler, func(m string) int {
+		if m == http.MethodGet {
+			cancel() // the client leaves while the read is under way
+			return http.StatusTooManyRequests
+		}
+		return 0
+	})
+	defer u.srv.Close()
+	hook := logHook(t)
+	counted := fallbacks("4xx") + fallbacks("5xx") + fallbacks("error")
+	r := archiveRequest(ctx, "x.zip")
+	r.Header.Set("X-Path", "/T~v")
+	r.Header.Set("X-Origin-Path", "/T")
+	newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100", "T/b-50")).ServeHTTP(httptest.NewRecorder(), r)
+	reqs, _ := u.take()
+	if got := fallbacks("4xx") + fallbacks("5xx") + fallbacks("error") - counted; got != 0 {
+		t.Errorf("vault_fallbacks_total +%v, want +0", got)
+	}
+	if w := warnings(hook); len(w) != 0 {
+		t.Errorf("warnings %v, want none", w)
+	}
+	if slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, "GET") && !strings.Contains(r, "~v/") }) {
+		t.Errorf("upstream saw a plain GET: %q", reqs)
+	}
+}
+
+// plainURL undoes fileURL's ~v, and finds none where fileURL put none.
+func TestPlainURL(t *testing.T) {
+	for _, base := range []string{"http://thp", "http://h/p~v"} {
+		for _, p := range []string{"s-70", "T/a-100", "T/d #1%/c #%-30", "T/q?r/s&t=u#v", "T/x~y-20", "T/x~v/y", "~v", "T~v/f"} {
+			v := fileURL(base, "deadbeef", p, true, "tok", "k")
+			want := fileURL(base, "deadbeef", p, false, "tok", "k")
+			if got, ok := plainURL(v); got != want || ok != (v != want) {
+				t.Errorf("plainURL(%q) = %q, %v; want %q, %v", v, got, ok, want, v != want)
+			}
+		}
+	}
+	if got, ok := plainURL("x"); got != "x" || ok {
+		t.Errorf("plainURL(%q) = %q, %v", "x", got, ok)
 	}
 }

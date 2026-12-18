@@ -24,14 +24,20 @@ reads as before, a `~v` inside the directory's path included; a directory
 whose own name ends with `~v` is not, as thp parses `/<id>/D~v~arch/...` to
 the same pair as `D`'s `~v~arch`.
 
-When Vault does not answer with its copy (no copy, or its database fails),
-the mod sends the read back to thp, which fetches it from itself as an
-external request: each file then takes a session-limiter slot and its bytes
-come out of the viewer's bucket, which the archive's own response also
-drains. thp allows five big files at once per torrent and session (a file of
-a size it has not seen yet counts as big, prefetched ones included); a read
-past that gets `429` and the archive breaks off mid-stream. Reads without
-`~v` are internal and not limited.
+When Vault does not answer with its copy (no copy, a copy being deleted, or
+its database fails), the mod sends the read back to thp, which fetches it
+from itself as an external request: a session-limiter slot and the viewer's
+bucket per file, and `429` past five big files at once per torrent and
+session (a file of a size thp has not seen yet counts as big, prefetched ones
+included). So a read through `~v` that fails before its first byte, with an
+error status or no answer, is made once more without `~v` and with the same
+range. That fallback read is the old path: internal, through the seeder, not
+limited, exactly what an archive without `~v` reads. From then on every read
+of the request goes without `~v` at once: live reads, prefetches, the zip
+CRC gap read and the refusal probe, whose refusal is then the plain answer's.
+A read cut by the client leaving is not retried, and a read failing mid-body
+breaks the archive off as it does without `~v`. Each fallback is one warning
+with the status alone and one count of `archiver_vault_fallbacks_total`.
 
 ## Streaming behaviour
 
@@ -84,7 +90,8 @@ Prometheus metrics are served on the prom port (`--prom-port`, see
 | `archiver_bytes_total` | `format` | Bytes written to clients, counted as they leave. |
 | `archiver_archive_duration_seconds` | `format` | Request wall time, all outcomes; the 30 s edge is the download-manager timeout. |
 | `archiver_file_fetch_duration_seconds` | | Upstream GET time to headers (swarm time to first byte), prefetches included. |
-| `archiver_file_fetches_total` | `outcome` | Upstream GETs: `ok`, `canceled` (client gone), `error`. |
+| `archiver_file_fetches_total` | `outcome` | Upstream GETs: `ok`, `canceled` (client gone), `error`. A read that fell back without `~v` counts once, with the plain read's outcome. |
+| `archiver_vault_fallbacks_total` | `status` (4xx/5xx/error) | Reads through `~v` (GETs and the probe's HEAD) made again without it; `4xx` includes thp's `429`, `error` is no answer. Each is a warning with the exact status and nothing else. |
 
 Client disconnects are logged at info level, everything else at error, so
 `level=error` in logs tracks the `upstream_error` + `error` series.

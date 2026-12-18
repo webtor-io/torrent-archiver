@@ -141,7 +141,10 @@ func newRefusals(ttl time.Duration, capacity int) *lazymap.LazyMap[int] {
 // may never GET (a link checker, a size query), where a HEAD otherwise
 // touches no upstream. Its GET is probed anyway; an entry expiring between
 // Status and Get costs one probe.
-func (s *Web) refusal(ctx context.Context, z Archive, begin, end int64, head bool) int {
+//
+// With vault, a probe through ~v that fails is made again without it, and
+// the plain answer decides (vaultReads).
+func (s *Web) refusal(ctx context.Context, z Archive, vault *vaultReads, begin, end int64, head bool) int {
 	fr := z.firstRead(ctx, begin, end)
 	if fr == nil {
 		return 0
@@ -151,7 +154,7 @@ func (s *Web) refusal(ctx context.Context, z Archive, begin, end int64, head boo
 			return 0
 		}
 	}
-	code, _ := s.refusals.Get(fr.url, func() (int, error) { return s.probe(fr) })
+	code, _ := s.refusals.Get(fr.url, func() (int, error) { return s.probe(vault, fr) })
 	return code
 }
 
@@ -159,10 +162,10 @@ func (s *Web) refusal(ctx context.Context, z Archive, begin, end int64, head boo
 // of the GET Write would send, answered without a body and without waiting
 // for the swarm. Off the request's context: concurrent requests for the
 // same URL share it, and the one that started it may leave first.
-func (s *Web) probe(fr *firstRead) (int, error) {
+func (s *Web) probe(vault *vaultReads, fr *firstRead) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	body, err := fetch.HTTP{Client: s.cl, Method: http.MethodHead}.Fetch(ctx, fr.url, fr.begin, fr.end)
+	body, err := vault.wrap(fetch.HTTP{Client: s.cl, Method: http.MethodHead}).Fetch(ctx, fr.url, fr.begin, fr.end)
 	if err == nil {
 		_ = body.Close()
 		refusalProbes.WithLabelValues(probeOK).Inc()
@@ -321,8 +324,11 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the directory's path does not turn it on. A directory whose own name
 	// ends with "~v" does: thp parses /<id>/T~v~arch/... to the same pair as
 	// T's ~v~arch (and archives T, its X-Origin-Path), so the two cannot be
-	// told apart here.
-	vault := r.Header.Get("X-Path") == r.Header.Get("X-Origin-Path")+"~v"
+	// told apart here. A read the mod fails goes to the seeder (vaultReads).
+	var vault *vaultReads
+	if r.Header.Get("X-Path") == r.Header.Get("X-Origin-Path")+"~v" {
+		vault = &vaultReads{}
+	}
 	path := r.Header.Get("X-Origin-Path")
 	if path == "" {
 		path = "/"
@@ -364,7 +370,7 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	name := filepath.Base(r.URL.Path)
 	format := archiveFormat(name)
-	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d vault=%t", infoHash, path, name, len(selected), vault)
+	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d vault=%t", infoHash, path, name, len(selected), vault != nil)
 
 	// From here the request is an archive attempt and is accounted
 	// for: the gauge spans the store lookup and Size as well, since
@@ -420,7 +426,7 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// it sent 206 and the first entry's header, failed on the first file,
 	// and a download manager retried every range at once.
 	if status != http.StatusRequestedRangeNotSatisfiable {
-		if code := s.refusal(r.Context(), z, begin, end, r.Method == http.MethodHead); code != 0 {
+		if code := s.refusal(r.Context(), z, vault, begin, end, r.Method == http.MethodHead); code != 0 {
 			archivesRefused.WithLabelValues(strconv.Itoa(code)).Inc()
 			http.Error(w, http.StatusText(code), code)
 			return

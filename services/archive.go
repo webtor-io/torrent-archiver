@@ -5,7 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
+
+	log "github.com/sirupsen/logrus"
+
+	"github.com/webtor-io/torrent-archiver/internal/fetch"
 )
 
 // Archive is a deterministic, range-addressable archive stream: Size is
@@ -103,6 +109,71 @@ func fileURL(baseURL string, infoHash string, path string, vault bool, token str
 		suffix = "~v/" + url.PathEscape(path[strings.LastIndex(path, "/")+1:])
 	}
 	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + suffix + "?download=true&token=" + token + "&api-key=" + apiKey
+}
+
+// plainURL is the URL fileURL builds without ~v for the file of a read
+// through ~v; ok is false for a URL it built without ~v. An escaped path
+// holds no "/" or "?", so the path's last "/" is the one of the suffix's
+// "~v/" or, without a suffix, the one after the info hash, which is hex.
+func plainURL(u string) (plain string, ok bool) {
+	p, _, _ := strings.Cut(u, "?")
+	i := strings.LastIndex(p, "/")
+	if i < 0 || !strings.HasSuffix(p[:i], "~v") {
+		return u, false
+	}
+	return p[:i-2] + u[len(p):], true
+}
+
+// vaultReads is one ~v~arch request's way back to the seeder. When Vault
+// does not answer with its copy, the mod sends the read back to thp, which
+// reads the file from itself as an external caller: a session-limiter slot
+// and the viewer's bucket per file, and 429 past five big files. A read
+// through ~v that fails before its first byte (an error status or no answer)
+// is therefore made once more without ~v, with the same range, as an
+// archive without ~v reads it; from then on every read of the request goes
+// without ~v at once. A read the client's leaving cut is not retried. nil:
+// the request reads without ~v.
+type vaultReads struct {
+	// plain is set by the first fallback; prefetches read it concurrently.
+	plain atomic.Bool
+}
+
+// wrap puts the fallback over base, which reads the request's files; a nil
+// v returns base.
+func (v *vaultReads) wrap(base fetch.Fetcher) fetch.Fetcher {
+	if v == nil {
+		return base
+	}
+	return vaultFetcher{v, base}
+}
+
+type vaultFetcher struct {
+	*vaultReads
+	base fetch.Fetcher
+}
+
+func (f vaultFetcher) Fetch(ctx context.Context, u string, begin, end int64) (io.ReadCloser, error) {
+	plain, ok := plainURL(u)
+	if !ok {
+		return f.base.Fetch(ctx, u, begin, end)
+	}
+	if f.plain.Load() {
+		return f.base.Fetch(ctx, plain, begin, end)
+	}
+	body, err := f.base.Fetch(ctx, u, begin, end)
+	if err == nil || ctx.Err() != nil {
+		return body, err
+	}
+	f.plain.Store(true)
+	status, class := fetchError, fetchError
+	var fe *fetch.Error
+	if errors.As(err, &fe) && fe.Status != 0 {
+		status, class = strconv.Itoa(fe.Status), strconv.Itoa(fe.Status/100)+"xx"
+	}
+	vaultFallbacks.WithLabelValues(class).Inc()
+	// The status alone: the URL names the file and carries the token.
+	log.WithField("status", status).Warn("read through ~v failed, reading from the seeder")
+	return f.base.Fetch(ctx, plain, begin, end)
 }
 
 // folderWalker emits every parent folder of the files it sees exactly once,

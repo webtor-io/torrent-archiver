@@ -33,8 +33,10 @@ type Zip struct {
 	baseURL  string
 	token    string
 	apiKey   string
-	vault    bool
-	cl       *http.Client
+	// vault, when non-nil, reads every file through thp's ~v mod (fileURL)
+	// and falls back to the seeder (vaultReads).
+	vault *vaultReads
+	cl    *http.Client
 	// crcs, when non-nil, lets resumed downloads keep correct central
 	// directory checksums (see ziphttp.CRCResumer).
 	crcs *CRCStore
@@ -47,7 +49,7 @@ func (s *Zip) ContentType() string {
 	return "application/zip"
 }
 
-func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault bool, crcs *CRCStore) *Zip {
+func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault *vaultReads, crcs *CRCStore) *Zip {
 	return &Zip{
 		files:    files,
 		infoHash: infoHash,
@@ -62,7 +64,7 @@ func NewZip(cl *http.Client, files []file, infoHash string, path string, baseURL
 }
 
 func (s *Zip) url(path string) string {
-	return fileURL(s.baseURL, s.infoHash, path, s.vault, s.token, s.apiKey)
+	return fileURL(s.baseURL, s.infoHash, path, s.vault != nil, s.token, s.apiKey)
 }
 
 func (s *Zip) folderHeader(name string, modified time.Time) *ziphttp.FileHeader {
@@ -166,7 +168,7 @@ func (s *Zip) Write(ctx context.Context, w io.Writer, start int64, end int64) er
 		}
 	}
 	zw := ziphttp.NewWriter(w, start, end, s.cl, resumer)
-	zw.SetFetcher(newFetcher(fetch.HTTP{Client: s.cl}, s.prefetch, s.files, s.url))
+	zw.SetFetcher(newFetcher(s.vault.wrap(fetch.HTTP{Client: s.cl}), s.prefetch, s.files, s.url))
 	defer func(zw *ziphttp.Writer) {
 		_ = zw.Close()
 	}(zw)

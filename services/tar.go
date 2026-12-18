@@ -24,8 +24,10 @@ type Tar struct {
 	baseURL  string
 	token    string
 	apiKey   string
-	vault    bool
-	cl       *http.Client
+	// vault, when non-nil, reads every file through thp's ~v mod (fileURL)
+	// and falls back to the seeder (vaultReads).
+	vault *vaultReads
+	cl    *http.Client
 	// prefetch, when enabled, reads upcoming small files ahead of the
 	// stream (see Prefetcher); zero value = off.
 	prefetch PrefetchConfig
@@ -34,7 +36,7 @@ type Tar struct {
 // SetPrefetch enables read-ahead of upcoming small files for Write.
 func (s *Tar) SetPrefetch(cfg PrefetchConfig) { s.prefetch = cfg }
 
-func NewTar(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault bool) *Tar {
+func NewTar(cl *http.Client, files []file, infoHash string, path string, baseURL string, token string, apiKey string, vault *vaultReads) *Tar {
 	return &Tar{
 		files:    files,
 		infoHash: infoHash,
@@ -64,7 +66,7 @@ func (s *Tar) header(f file, withURL bool) *tarhttp.FileHeader {
 }
 
 func (s *Tar) url(path string) string {
-	return fileURL(s.baseURL, s.infoHash, path, s.vault, s.token, s.apiKey)
+	return fileURL(s.baseURL, s.infoHash, path, s.vault != nil, s.token, s.apiKey)
 }
 
 // write runs the shared folder walk + per-file emission; withURL toggles
@@ -115,7 +117,7 @@ func (s *Tar) firstRead(ctx context.Context, start int64, end int64) *firstRead 
 
 func (s *Tar) Write(ctx context.Context, w io.Writer, start int64, end int64) error {
 	tw := tarhttp.NewWriter(w, start, end, s.cl)
-	tw.SetFetcher(newFetcher(fetch.HTTP{Client: s.cl}, s.prefetch, s.files, s.url))
+	tw.SetFetcher(newFetcher(s.vault.wrap(fetch.HTTP{Client: s.cl}), s.prefetch, s.files, s.url))
 	log.Infof("start building tar archive for path=%s infoHash=%s", s.path, s.infoHash)
 	if _, err := s.write(ctx, tw, true); err != nil {
 		return err

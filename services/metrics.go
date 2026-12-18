@@ -80,6 +80,13 @@ var (
 		Name:      "file_fetches_total",
 		Help:      "Upstream GETs for file content, prefetches included. canceled is the request context ending first (client gone).",
 	}, []string{"outcome"})
+
+	vaultFallbacks = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "archiver",
+		Name:      "vault_fallbacks_total",
+		Help: "Reads of a ~v~arch archive through thp's ~v mod (GETs and the refusal probe's HEAD) that failed before the first byte and were made again without ~v, on the seeder, " +
+			"by the ~v answer's status class: 4xx (429 is thp's session limiter), 5xx, or error (no answer). The rest of the request then reads without ~v and is not counted.",
+	}, []string{"status"})
 )
 
 const (
@@ -119,6 +126,9 @@ func init() {
 	}
 	for _, o := range []string{probeOK, probeRefused, probeError, probeTimedOut} {
 		refusalProbes.WithLabelValues(o)
+	}
+	for _, s := range []string{"4xx", "5xx", fetchError} {
+		vaultFallbacks.WithLabelValues(s)
 	}
 }
 
