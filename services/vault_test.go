@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	log "github.com/sirupsen/logrus"
@@ -349,17 +350,24 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 							}
 						}
 						// Sticky: past the first failure, a read goes plain
-						// at once. Live reads are sequential; only the
-						// prefetches started before it may still go through
-						// ~v.
-						if pf.Depth == 0 {
-							first := slices.IndexFunc(reqs, func(r string) bool { return slices.Contains(failed, r) })
-							for _, r := range reqs[max(first, 0):] {
-								if strings.Contains(r, "~v/") && !slices.Contains(failed, r) {
+						// at once. Live reads are sequential, so nothing
+						// goes through ~v after it but the transport's
+						// retries of that very read (a dropped connection
+						// is retried on each reused one); the mod fails
+						// every ~v read, so excluding the failed ones would
+						// pass a fallback per read. Only the prefetches
+						// started before it may still go through ~v.
+						if first := slices.IndexFunc(reqs, func(r string) bool { return slices.Contains(failed, r) }); pf.Depth == 0 && first >= 0 {
+							rest := reqs[first+1:]
+							for len(rest) > 0 && rest[0] == reqs[first] {
+								rest = rest[1:]
+							}
+							for _, r := range rest {
+								if strings.Contains(r, "~v/") {
 									t.Errorf("%s: %q went through ~v after %q failed", at, r, reqs[first])
 								}
 							}
-						} else if len(failed) > 1+depth {
+						} else if pf.Depth > 0 && len(failed) > 1+depth {
 							t.Errorf("%s: %d reads failed through ~v, want at most the live one and %d prefetches: %q", at, len(failed), depth, failed)
 						}
 						if slices.ContainsFunc(failed, func(r string) bool { return strings.HasPrefix(r, http.MethodHead) }) &&
@@ -400,6 +408,36 @@ func TestHandler_VaultProbeFallbackRefuses(t *testing.T) {
 		if got := fallbacks("4xx") - counted; got != 1 {
 			t.Errorf("%s: vault_fallbacks_total{4xx} +%v, want +1", format, got)
 		}
+	}
+}
+
+// Each of the probe's reads waits probeTimeout of its own: thp's limiter
+// holds its 429 for seconds, and a read through ~v that fails late, or not
+// at all, must still leave the plain read, which decides, time to answer.
+func TestHandler_VaultProbeFallbackHasItsOwnTimeout(t *testing.T) {
+	defer func(d time.Duration) { probeTimeout = d }(probeTimeout)
+	probeTimeout = time.Second
+	for _, c := range []struct {
+		name string
+		hold time.Duration // before the mod's 429
+	}{{"late 429", 600 * time.Millisecond}, {"no answer", 1500 * time.Millisecond}} {
+		t.Run(c.name, func(t *testing.T) {
+			plain := newStatusUpstream(http.StatusForbidden, 600*time.Millisecond)
+			defer plain.srv.Close()
+			u := newModUpstream(plain.srv.Config.Handler, func(string) int {
+				time.Sleep(c.hold)
+				return http.StatusTooManyRequests
+			})
+			defer u.srv.Close()
+			r := archiveRequest(context.Background(), "x.zip")
+			r.Header.Set("X-Path", "/T~v")
+			r.Header.Set("X-Origin-Path", "/T")
+			w := httptest.NewRecorder()
+			newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100")).ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status %d, want the seeder's 403 within its own probeTimeout", w.Code)
+			}
+		})
 	}
 }
 
