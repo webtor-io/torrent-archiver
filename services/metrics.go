@@ -72,7 +72,7 @@ var (
 		Name:      "file_fetch_duration_seconds",
 		Help: "Time until the upstream GET for one file returns its headers — the swarm's time to first byte. " +
 			"The body then streams at the client's pace, which is why it is not included. " +
-			"A read of a ~v~arch archive that fell back without ~v is timed whole: the failed ~v read and the plain one.",
+			"A read that fell back without the source mods is timed whole: the failed read through them and the plain one.",
 		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, 120},
 	})
 
@@ -82,13 +82,13 @@ var (
 		Help:      "Upstream GETs for file content, prefetches included. canceled is the request context ending first (client gone).",
 	}, []string{"outcome"})
 
-	vaultFallbacks = promauto.NewCounterVec(prometheus.CounterOpts{
+	sourceModsFallbacks = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "archiver",
-		Name:      "vault_fallbacks_total",
-		Help: "Reads of a ~v~arch archive through thp's ~v mod (GETs and the refusal probe's HEAD) that failed before the first byte and were made again without ~v, on the seeder, " +
-			"by the ~v answer's status class: 4xx (429 is thp's session limiter), 5xx, or error (no answer). " +
-			"Counts reads, not requests: reads started after the first fallback go without ~v and are not counted, " +
-			"but prefetches already under way through ~v fall back each on its own, so one request counts up to 1 + the prefetch depth.",
+		Name:      "source_mods_fallbacks_total",
+		Help: "Reads through an archive's source mods (GETs and the refusal probe's HEAD) that failed before the first byte and were made again without them, " +
+			"by the answer's status class: 4xx (429 is thp's session limiter), 5xx, or error (no answer). " +
+			"Counts reads, not requests: reads started after the first fallback go without the mods and are not counted, " +
+			"but prefetches already under way through them fall back each on its own, so one request counts up to 1 + the prefetch depth.",
 	}, []string{"status"})
 )
 
@@ -131,7 +131,7 @@ func init() {
 		refusalProbes.WithLabelValues(o)
 	}
 	for _, s := range []string{"4xx", "5xx", fetchError} {
-		vaultFallbacks.WithLabelValues(s)
+		sourceModsFallbacks.WithLabelValues(s)
 	}
 }
 

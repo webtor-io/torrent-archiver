@@ -83,7 +83,10 @@ func run(c *cli.Context) error {
 	}
 
 	// Setting WebService
-	web := s.NewWeb(c, torrentStore, httpClient, crcStore)
+	web, err := s.NewWeb(c, torrentStore, httpClient, crcStore)
+	if err != nil {
+		return err
+	}
 	// Bound before any servable starts (see Web.Listen).
 	if err := web.Listen(); err != nil {
 		return err
@@ -94,7 +97,7 @@ func run(c *cli.Context) error {
 	serve := cs.NewServe(services...)
 
 	// And SERVE!
-	err := serve.Serve()
+	err = serve.Serve()
 
 	// Drain here, not in a defer: in-flight archives still read from the
 	// torrent store and write CRCs to Redis, whose clients the defers above

@@ -19,17 +19,36 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
+// asThp answers a read through mods as thp does for mods that return the
+// file's bytes unchanged: as the file's own read. thp strips every trailing
+// "~<mod>" it knows; here "a" and "v".
+func asThp(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		for {
+			q := strings.TrimSuffix(strings.TrimSuffix(p, "~v"), "~a")
+			if q == p {
+				break
+			}
+			p = q
+		}
+		r = r.Clone(r.Context())
+		r.URL.Path, r.URL.RawPath = p, ""
+		h.ServeHTTP(w, r)
+	})
+}
+
 // rest-api exports a directory of a torrent Vault holds whole as
 // /<id>/<dir>~v~arch/<name>.zip. thp strips ~v from X-Origin-Path only, and
-// the archiver then reads each file through thp's ~v mod at its usual URL +
-// "~v/" + its escaped base name (the name rest-api puts after a file's ~v); a
-// file whose path has "~" is read as without ~v. The header pairs are what
-// thp e078c5d sends for each URL (url_parser.go:201-219, web.go:693-694),
-// recorded through its mux. Every read goes through fileURL: the HEAD probe,
-// prefetch, and every Range window, in both formats, for every file at every
-// depth and under a ?paths= selection; the archive's bytes, Content-Length
-// and ETag are those of the same archive read without ~v.
-func TestHandler_VaultReadsThroughMod(t *testing.T) {
+// with v in ARCHIVE_SOURCE_MODS the archiver then reads each file at its
+// usual URL with "~v" right before "?"; a file whose path has "~" is read
+// plainly. The header pairs are what thp e078c5d sends for each URL
+// (url_parser.go:201-219, web.go:693-694). Every read goes through the
+// mods: the HEAD probe, prefetch, and every Range window, in both formats,
+// for every file at every depth and under a ?paths= selection; the
+// archive's bytes, Content-Length and ETag are those of the same archive
+// read without mods. A pair whose mods are not all listed reads plainly.
+func TestHandler_SourceMods(t *testing.T) {
 	files := filesNamed(
 		"T/a-100",
 		"T/d #1%/c #%-30",
@@ -51,13 +70,13 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 		"/deadbeef/T%2FS%2FE%2FF%2Ff-400" + q,
 		"/deadbeef/T%2FS%2Fq~r%2Fn-15" + q,
 	}
-	vault := []string{
-		"/deadbeef/T%2Fa-100~v/a-100" + q,
-		"/deadbeef/T%2Fd%20%231%25%2Fc%20%23%25-30~v/c%20%23%25-30" + q,
+	modded := []string{
+		"/deadbeef/T%2Fa-100~v" + q,
+		"/deadbeef/T%2Fd%20%231%25%2Fc%20%23%25-30~v" + q,
 		"/deadbeef/T%2Fx~y-20" + q,
-		"/deadbeef/T%2FS%2Fg-50~v/g-50" + q,
-		"/deadbeef/T%2FS%2FE%2Fh-60~v/h-60" + q,
-		"/deadbeef/T%2FS%2FE%2FF%2Ff-400~v/f-400" + q,
+		"/deadbeef/T%2FS%2Fg-50~v" + q,
+		"/deadbeef/T%2FS%2FE%2Fh-60~v" + q,
+		"/deadbeef/T%2FS%2FE%2FF%2Ff-400~v" + q,
 		"/deadbeef/T%2FS%2Fq~r%2Fn-15" + q,
 	}
 	of := func(urls []string, i ...int) (r []string) {
@@ -68,58 +87,75 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 	}
 	const absent = "\x00"
 	cases := []struct {
-		name, xPath, xOrigin string
-		want                 []string
+		// allow is ARCHIVE_SOURCE_MODS.
+		name, allow, xPath, xOrigin string
+		want                        []string
 		// paths is the ?paths= selection as rest-api passes it: sorted,
 		// torrent-rooted, no leading slash.
 		paths []string
 		// files is the torrent's, files when nil.
 		files fixedFiles
 	}{
-		{"root: /<id>/~v~arch", "/~v", "/", vault, nil, nil},
-		{"one level: /<id>/T~v~arch", "/T~v", "/T", vault, nil, nil},
-		{"nested, space % #: /<id>/T/d%20%231%25~v~arch", "/T/d #1%~v", "/T/d #1%", of(vault, 1), nil, nil},
-		{"today: /<id>/T~arch", "/T", "/T", plain, nil, nil},
+		{"root: /<id>/~v~arch", "v", "/~v", "/", modded, nil, nil},
+		{"one level: /<id>/T~v~arch", "v", "/T~v", "/T", modded, nil, nil},
+		{"nested, space % #: /<id>/T/d%20%231%25~v~arch", "v", "/T/d #1%~v", "/T/d #1%", of(modded, 1), nil, nil},
+		{"today: /<id>/T~arch", "v", "/T", "/T", plain, nil, nil},
 		// Directory "T~v/d~v", which rest-api leaves without ~v: thp strips
 		// "~v/d~v" from X-Origin-Path. Not this archive's mod, though X-Path
 		// holds "~v" and ends with it.
-		{"~v inside a directory path: /<id>/T~v/d~v~arch", "/T~v/d~v", "/T", plain, nil, nil},
+		{"~v inside a directory path: /<id>/T~v/d~v~arch", "v", "/T~v/d~v", "/T", plain, nil, nil},
 		// Directory "T~v", which rest-api leaves without ~v: thp's parse
 		// loses the difference, the pair is the one of /<id>/T~v~arch, and
 		// the archive reads through the mod (of "T", thp's X-Origin-Path).
-		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "/T~v", "/T", vault, nil, nil},
+		{"directory named T~v: /<id>/T~v~arch/T~v.zip", "v", "/T~v", "/T", modded, nil, nil},
 		// Raw headers: X-Origin-Path defaults to "/" only afterwards.
-		{"no X-Origin-Path", "/~v", absent, plain, nil, nil},
-		{"no thp headers", absent, absent, plain, nil, nil},
+		{"no X-Origin-Path", "v", "/~v", absent, plain, nil, nil},
+		{"no thp headers", "v", absent, absent, plain, nil, nil},
+		{"X-Origin-Path a prefix of the name: /T2~v, /T", "v", "/T2~v", "/T", plain, nil, nil},
+		{"X-Path not under X-Origin-Path: ~v, /T", "v", "~v", "/T", plain, nil, nil},
+		// The allowlist: every mod listed, or none passed.
+		{"ARCHIVE_SOURCE_MODS empty", "", "/T~v", "/T", plain, nil, nil},
+		{"unlisted: /<id>/T~hls~arch", "v", "/T~hls", "/T", plain, nil, nil},
+		{"one unlisted, last: ~v~hls", "v", "/T~v~hls", "/T", plain, nil, nil},
+		{"one unlisted, first: ~hls~v", "v", "/T~hls~v", "/T", plain, nil, nil},
+		{"extra: ~v:1", "v", "/T~v:1", "/T", plain, nil, nil},
+		{"mod path: ~v/x", "v", "/T~v/x", "/T", plain, nil, nil},
+		{"empty name: ~~v", "v", "/T~~v", "/T", plain, nil, nil},
+		{"two listed, in order: ~a~v", "a,v", "/T~a~v", "/T",
+			[]string{"/deadbeef/T%2Fa-100~a~v" + q, "/deadbeef/T%2Fx~y-20" + q}, []string{"T/a-100", "T/x~y-20"}, nil},
 		// Subfolders: a file is named by its torrent path, not the
-		// archive's, at any depth; under "q~r" it goes without ~v.
-		{"two levels, with a subfolder: /<id>/T/S/E~v~arch", "/T/S/E~v", "/T/S/E", of(vault, 4, 5), nil, nil},
-		{"three levels: /<id>/T/S/E/F~v~arch", "/T/S/E/F~v", "/T/S/E/F", of(vault, 5), nil, nil},
-		{"folder of folders: /<id>/T/S~v~arch", "/T/S~v", "/T/S", of(vault, 3, 4, 5, 6), nil, nil},
-		// A selection narrows the files, the archive's mod stays.
-		{"selection at the root: /<id>/~v~arch?paths=", "/~v", "/", of(vault, 0, 5), []string{"T/S/E/F/f-400", "T/a-100"}, nil},
-		{"selection in a subfolder: /<id>/T/S~v~arch?paths=", "/T/S~v", "/T/S", of(vault, 3, 4), []string{"T/S/E/h-60", "T/S/g-50"}, nil},
-		{"selected folder, its whole subtree", "/T~v", "/T", of(vault, 4, 5), []string{"T/S/E"}, nil},
-		{"selected folder and files", "/T~v", "/T", of(vault, 0, 1, 4, 5), []string{"T/S/E", "T/a-100", "T/d #1%/c #%-30"}, nil},
-		{"selected file and folder with ~", "/T~v", "/T", of(vault, 2, 3, 6), []string{"T/S/g-50", "T/S/q~r", "T/x~y-20"}, nil},
-		{"selection today: /<id>/T~arch?paths=", "/T", "/T", of(plain, 0, 4, 5), []string{"T/S/E", "T/a-100"}, nil},
-		// A single-file torrent: its only file has no "/", and is its own
-		// base name.
-		{"single-file torrent: /<id>/~v~arch", "/~v", "/", []string{"/deadbeef/s-70~v/s-70" + q}, nil, single},
-		{"single-file torrent today: /<id>/~arch", "/", "/", []string{"/deadbeef/s-70" + q}, nil, single},
+		// archive's, at any depth; under "q~r" it goes without mods.
+		{"two levels, with a subfolder: /<id>/T/S/E~v~arch", "v", "/T/S/E~v", "/T/S/E", of(modded, 4, 5), nil, nil},
+		{"three levels: /<id>/T/S/E/F~v~arch", "v", "/T/S/E/F~v", "/T/S/E/F", of(modded, 5), nil, nil},
+		{"folder of folders: /<id>/T/S~v~arch", "v", "/T/S~v", "/T/S", of(modded, 3, 4, 5, 6), nil, nil},
+		// A selection narrows the files, the archive's mods stay.
+		{"selection at the root: /<id>/~v~arch?paths=", "v", "/~v", "/", of(modded, 0, 5), []string{"T/S/E/F/f-400", "T/a-100"}, nil},
+		{"selection in a subfolder: /<id>/T/S~v~arch?paths=", "v", "/T/S~v", "/T/S", of(modded, 3, 4), []string{"T/S/E/h-60", "T/S/g-50"}, nil},
+		{"selected folder, its whole subtree", "v", "/T~v", "/T", of(modded, 4, 5), []string{"T/S/E"}, nil},
+		{"selected folder and files", "v", "/T~v", "/T", of(modded, 0, 1, 4, 5), []string{"T/S/E", "T/a-100", "T/d #1%/c #%-30"}, nil},
+		{"selected file and folder with ~", "v", "/T~v", "/T", of(modded, 2, 3, 6), []string{"T/S/g-50", "T/S/q~r", "T/x~y-20"}, nil},
+		{"selection today: /<id>/T~arch?paths=", "v", "/T", "/T", of(plain, 0, 4, 5), []string{"T/S/E", "T/a-100"}, nil},
+		// A single-file torrent: its only file has no "/".
+		{"single-file torrent: /<id>/~v~arch", "v", "/~v", "/", []string{"/deadbeef/s-70~v" + q}, nil, single},
+		{"single-file torrent today: /<id>/~arch", "v", "/", "/", []string{"/deadbeef/s-70" + q}, nil, single},
 	}
 	for _, format := range []string{formatZip, formatTar} {
 		for _, c := range cases {
 			t.Run(format+"/"+c.name, func(t *testing.T) {
+				allowed, err := parseSourceMods(c.allow)
+				if err != nil {
+					t.Fatal(err)
+				}
 				u := newUpstream(0)
 				defer u.srv.Close()
 				var mu sync.Mutex
 				var seen []string
+				thp := asThp(u.srv.Config.Handler)
 				rec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					seen = append(seen, r.RequestURI)
 					mu.Unlock()
-					u.srv.Config.Handler.ServeHTTP(w, r)
+					thp.ServeHTTP(w, r)
 				}))
 				defer rec.Close()
 				query := url.Values{"download": {"true"}, "paths": c.paths}.Encode()
@@ -136,6 +172,7 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 					}
 					web := newTestWeb(&upstream{srv: rec}, fs)
 					web.prefetch = prefetch
+					web.allowedMods = allowed
 					r := archiveRequest(context.Background(), "x."+format+"?"+query)
 					r.Header.Set("X-Token", "tok")
 					if xPath != absent {
@@ -173,19 +210,65 @@ func TestHandler_VaultReadsThroughMod(t *testing.T) {
 						if cl, _ := strconv.Atoi(w.Header().Get("Content-Length")); cl != w.Body.Len() {
 							t.Errorf("range %q prefetch %d: Content-Length %d, body %d", rng, pf.Depth, cl, w.Body.Len())
 						}
-						// Without ~v: X-Path as thp sends it for /<id>/<dir>~arch.
+						// Without mods: X-Path as thp sends it for /<id>/<dir>~arch.
 						twin, _ := get(c.xOrigin, rng, pf)
 						if !bytes.Equal(w.Body.Bytes(), twin.Body.Bytes()) {
-							t.Errorf("range %q prefetch %d: the archive differs from the one read without ~v", rng, pf.Depth)
+							t.Errorf("range %q prefetch %d: the archive differs from the one read without mods", rng, pf.Depth)
 						}
 						for _, h := range []string{"Content-Length", "Content-Range", "Etag"} {
 							if w.Header().Get(h) != twin.Header().Get(h) {
-								t.Errorf("range %q prefetch %d: %s %q, without ~v %q", rng, pf.Depth, h, w.Header().Get(h), twin.Header().Get(h))
+								t.Errorf("range %q prefetch %d: %s %q, without mods %q", rng, pf.Depth, h, w.Header().Get(h), twin.Header().Get(h))
 							}
 						}
 					}
 				}
 			})
+		}
+	}
+}
+
+// ARCHIVE_SOURCE_MODS takes thp's mod names alone: a name with an extra, a
+// path, a "~" or nothing at all would be passed on as is, so it stops the
+// start instead.
+func TestParseSourceMods(t *testing.T) {
+	for v, want := range map[string][]string{"": nil, "v": {"v"}, "a,v": {"a", "v"}, "link-seeder,v": {"link-seeder", "v"}} {
+		if got, err := parseSourceMods(v); err != nil || !slices.Equal(got, want) {
+			t.Errorf("parseSourceMods(%q) = %q, %v; want %q", v, got, err, want)
+		}
+	}
+	for _, v := range []string{"v:1", "v/x", "~v", "v,", ",v", "v,,a", " v", "V", "v?x", "v%7E"} {
+		if got, err := parseSourceMods(v); err == nil {
+			t.Errorf("parseSourceMods(%q) = %q, want an error", v, got)
+		}
+	}
+}
+
+// A read through the mods is the file's plain URL with the mods right
+// before "?", which thp parses back to the file's path and the mods: the
+// path's escaping hides no "~" in it, nor "/" or "?". A path with "~"
+// stays plain, its "~v" ending included; so does every URL without mods.
+func TestSourceModsURL(t *testing.T) {
+	var none *sourceMods
+	for _, base := range []string{"http://thp", "http://h/p~v"} {
+		for _, p := range []string{"s-70", "T/a-100", "T/d #1%/c #%-30", "T/q?r/s&t=u#v", "T/a~v", "T/x~y-20", "T/x~v/y", "~v", "T~v/f", "a~a~v"} {
+			plain := fileURL(base, "deadbeef", p, "tok", "k")
+			if got, ok := none.url(plain); got != plain || ok {
+				t.Errorf("nil: url(%q) = %q, %v", plain, got, ok)
+			}
+			for _, mods := range []string{"~v", "~a~v"} {
+				got, ok := (&sourceMods{mods: mods}).url(plain)
+				if strings.Contains(p, "~") {
+					if got != plain || ok {
+						t.Errorf("%s: url(%q) = %q, %v; want it unchanged", mods, plain, got, ok)
+					}
+					continue
+				}
+				u, err := url.Parse(got)
+				pu, _ := url.Parse(plain)
+				if !ok || err != nil || u.Path != pu.Path+mods || u.RawQuery != pu.RawQuery || u.Host != pu.Host {
+					t.Errorf("%s: url(%q) = %q, %v; thp reads path %q query %q", mods, plain, got, ok, u.Path, u.RawQuery)
+				}
+			}
 		}
 	}
 }
@@ -202,12 +285,16 @@ type modUpstream struct {
 	failed []string
 }
 
+// modded reports whether a request URI is a read through ~v.
+func modded(uri string) bool { return strings.Contains(uri, "~v?") }
+
 func newModUpstream(plain http.Handler, fail func(method string) int) *modUpstream {
 	u := &modUpstream{}
+	thp := asThp(plain)
 	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := r.Method + " " + r.RequestURI + " " + r.Header.Get("Range")
 		code := 0
-		if strings.Contains(r.RequestURI, "~v/") {
+		if modded(r.RequestURI) {
 			code = fail(r.Method)
 		}
 		u.mu.Lock()
@@ -223,7 +310,7 @@ func newModUpstream(plain http.Handler, fail func(method string) int) *modUpstre
 			conn, _, _ := w.(http.Hijacker).Hijack()
 			_ = conn.Close()
 		default:
-			plain.ServeHTTP(w, r)
+			thp.ServeHTTP(w, r)
 		}
 	}))
 	return u
@@ -235,6 +322,13 @@ func (u *modUpstream) take() (reqs, failed []string) {
 	reqs, failed = u.reqs, u.failed
 	u.reqs, u.failed = nil, nil
 	return reqs, failed
+}
+
+// modWeb is a handler with v in ARCHIVE_SOURCE_MODS.
+func modWeb(u *modUpstream, files fixedFiles) *Web {
+	web := newTestWeb(&upstream{srv: u.srv}, files)
+	web.allowedMods = []string{"v"}
+	return web
 }
 
 // logHook records the standard logger's entries until the test ends.
@@ -254,18 +348,18 @@ func warnings(h *logtest.Hook) (w []*log.Entry) {
 }
 
 func fallbacks(label string) float64 {
-	return testutil.ToFloat64(vaultFallbacks.WithLabelValues(label))
+	return testutil.ToFloat64(sourceModsFallbacks.WithLabelValues(label))
 }
 
-// When the mod does not answer with Vault's copy, thp reads the file from
-// itself as an external caller, and its session limiter answers the
-// archive's sixth big file with 429. A read through ~v that fails before
-// its first byte is made again without ~v, on the seeder as an archive
-// without ~v reads it, and so is every read of the request after it: the
-// probe's, the CRC gap's, prefetches and live reads alike. The archive is
-// the one read without ~v; each fallback is one warning with the status
-// alone, and one count.
-func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
+// When Vault's mod does not answer with Vault's copy, thp reads the file
+// from itself as an external caller, and its session limiter answers the
+// archive's sixth big file with 429. A read through the mods that fails
+// before its first byte is made again without them, on the seeder as an
+// archive without mods reads it, and so is every read of the request after
+// it: the probe's, the CRC gap's, prefetches and live reads alike. The
+// archive is the one read without mods; each fallback is one warning with
+// the status alone, and one count.
+func TestHandler_SourceModsFallBack(t *testing.T) {
 	files := filesNamed("T/a-100", "T/x~y-20", "T/b-50", "T/S/c-60", "T/d-30", "T/e-40")
 	const depth = 3
 	cases := []struct {
@@ -293,7 +387,7 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 				defer u.srv.Close()
 				get := func(xPath, rng string, pf PrefetchConfig) *httptest.ResponseRecorder {
 					t.Helper()
-					web := newTestWeb(&upstream{srv: u.srv}, files)
+					web := modWeb(u, files)
 					web.prefetch = pf
 					r := archiveRequest(context.Background(), "x."+format)
 					r.Header.Set("X-Token", "tok")
@@ -324,21 +418,21 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 						at := fmt.Sprintf("range %q prefetch %d", rng, pf.Depth)
 
 						if w.Code != twin.Code || (w.Code != http.StatusOK && w.Code != http.StatusPartialContent) {
-							t.Fatalf("%s: status %d, without ~v %d", at, w.Code, twin.Code)
+							t.Fatalf("%s: status %d, without mods %d", at, w.Code, twin.Code)
 						}
 						if !bytes.Equal(w.Body.Bytes(), twin.Body.Bytes()) {
-							t.Errorf("%s: the archive differs from the one read without ~v", at)
+							t.Errorf("%s: the archive differs from the one read without mods", at)
 						}
 						for _, h := range []string{"Content-Length", "Content-Range", "Etag"} {
 							if w.Header().Get(h) != twin.Header().Get(h) {
-								t.Errorf("%s: %s %q, without ~v %q", at, h, w.Header().Get(h), twin.Header().Get(h))
+								t.Errorf("%s: %s %q, without mods %q", at, h, w.Header().Get(h), twin.Header().Get(h))
 							}
 						}
 						if rng == "" && len(failed) == 0 {
 							t.Fatalf("%s: no read failed through ~v, the fixture is not exercised (upstream saw %q)", at, reqs)
 						}
 						if got := fallbacks(c.label) - counted; got != float64(len(failed)) {
-							t.Errorf("%s: vault_fallbacks_total{%s} +%v, want +%d (%q)", at, c.label, got, len(failed), failed)
+							t.Errorf("%s: source_mods_fallbacks_total{%s} +%v, want +%d (%q)", at, c.label, got, len(failed), failed)
 						}
 						warns := warnings(hook)
 						if len(warns) != len(failed) {
@@ -363,7 +457,7 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 								rest = rest[1:]
 							}
 							for _, r := range rest {
-								if strings.Contains(r, "~v/") {
+								if modded(r) {
 									t.Errorf("%s: %q went through ~v after %q failed", at, r, reqs[first])
 								}
 							}
@@ -371,7 +465,7 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 							t.Errorf("%s: %d reads failed through ~v, want at most the live one and %d prefetches: %q", at, len(failed), depth, failed)
 						}
 						if slices.ContainsFunc(failed, func(r string) bool { return strings.HasPrefix(r, http.MethodHead) }) &&
-							slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, http.MethodGet) && strings.Contains(r, "~v/") }) {
+							slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, http.MethodGet) && modded(r) }) {
 							t.Errorf("%s: the probe fell back, and a GET still went through ~v: %q", at, reqs)
 						}
 					}
@@ -381,9 +475,9 @@ func TestHandler_VaultFallsBackToSeeder(t *testing.T) {
 	}
 }
 
-// The probe's refusal is the plain read's when the read through ~v fails:
-// the mod's 429 is no refusal, the seeder's 403 is.
-func TestHandler_VaultProbeFallbackRefuses(t *testing.T) {
+// The probe's refusal is the plain read's when the read through the mods
+// fails: the mod's 429 is no refusal, the seeder's 403 is.
+func TestHandler_SourceModsProbeFallbackRefuses(t *testing.T) {
 	plain := newStatusUpstream(http.StatusForbidden, 0)
 	defer plain.srv.Close()
 	u := newModUpstream(plain.srv.Config.Handler, func(string) int { return http.StatusTooManyRequests })
@@ -394,27 +488,51 @@ func TestHandler_VaultProbeFallbackRefuses(t *testing.T) {
 		r.Header.Set("X-Path", "/T~v")
 		r.Header.Set("X-Origin-Path", "/T")
 		w := httptest.NewRecorder()
-		newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100", "T/b-50")).ServeHTTP(w, r)
+		modWeb(u, filesNamed("T/a-100", "T/b-50")).ServeHTTP(w, r)
 		reqs, _ := u.take()
 		if w.Code != http.StatusForbidden {
 			t.Errorf("%s: status %d, want the seeder's 403 (upstream saw %q)", format, w.Code, reqs)
 		}
-		if len(reqs) != 2 || !strings.HasPrefix(reqs[0], "HEAD /deadbeef/T%2Fa-100~v/a-100?") || !strings.HasPrefix(reqs[1], "HEAD /deadbeef/T%2Fa-100?") {
+		if len(reqs) != 2 || !strings.HasPrefix(reqs[0], "HEAD /deadbeef/T%2Fa-100~v?") || !strings.HasPrefix(reqs[1], "HEAD /deadbeef/T%2Fa-100?") {
 			t.Errorf("%s: upstream saw %q, want the probe through ~v, then plain, and nothing else", format, reqs)
 		}
 		if got := refusedCount(http.StatusForbidden) - refused; got != 1 {
 			t.Errorf("%s: archives_refused_total{403} +%v, want +1", format, got)
 		}
 		if got := fallbacks("4xx") - counted; got != 1 {
-			t.Errorf("%s: vault_fallbacks_total{4xx} +%v, want +1", format, got)
+			t.Errorf("%s: source_mods_fallbacks_total{4xx} +%v, want +1", format, got)
+		}
+	}
+}
+
+// The probe's answer is kept under the URL it asked first: the mods' answer
+// is not the plain read's, nor the other way round.
+func TestHandler_SourceModsProbeKeptApart(t *testing.T) {
+	plain := newStatusUpstream(http.StatusForbidden, 0)
+	defer plain.srv.Close()
+	u := newModUpstream(plain.srv.Config.Handler, func(string) int { return http.StatusOK })
+	defer u.srv.Close()
+	web := modWeb(u, filesNamed("T/a-100", "T/b-50"))
+	for i, c := range []struct {
+		xPath string
+		code  int
+	}{{"/T~v", http.StatusOK}, {"/T", http.StatusForbidden}, {"/T~v", http.StatusOK}} {
+		r := archiveRequest(context.Background(), "x.zip")
+		r.Header.Set("X-Path", c.xPath)
+		r.Header.Set("X-Origin-Path", "/T")
+		w := httptest.NewRecorder()
+		web.ServeHTTP(w, r)
+		if w.Code != c.code {
+			t.Errorf("request %d, X-Path %s: status %d, want %d", i, c.xPath, w.Code, c.code)
 		}
 	}
 }
 
 // Each of the probe's reads waits probeTimeout of its own: thp's limiter
-// holds its 429 for seconds, and a read through ~v that fails late, or not
-// at all, must still leave the plain read, which decides, time to answer.
-func TestHandler_VaultProbeFallbackHasItsOwnTimeout(t *testing.T) {
+// holds its 429 for seconds, and a read through the mods that fails late,
+// or not at all, must still leave the plain read, which decides, time to
+// answer.
+func TestHandler_SourceModsProbeFallbackHasItsOwnTimeout(t *testing.T) {
 	defer func(d time.Duration) { probeTimeout = d }(probeTimeout)
 	probeTimeout = time.Second
 	for _, c := range []struct {
@@ -433,7 +551,7 @@ func TestHandler_VaultProbeFallbackHasItsOwnTimeout(t *testing.T) {
 			r.Header.Set("X-Path", "/T~v")
 			r.Header.Set("X-Origin-Path", "/T")
 			w := httptest.NewRecorder()
-			newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100")).ServeHTTP(w, r)
+			modWeb(u, filesNamed("T/a-100")).ServeHTTP(w, r)
 			if w.Code != http.StatusForbidden {
 				t.Errorf("status %d, want the seeder's 403 within its own probeTimeout", w.Code)
 			}
@@ -441,9 +559,9 @@ func TestHandler_VaultProbeFallbackHasItsOwnTimeout(t *testing.T) {
 	}
 }
 
-// A read cut by the client leaving is not Vault's failure: it is neither
+// A read cut by the client leaving is not the mods' failure: it is neither
 // retried nor counted.
-func TestHandler_VaultClientGoneIsNoFallback(t *testing.T) {
+func TestHandler_SourceModsClientGoneIsNoFallback(t *testing.T) {
 	plain := newUpstream(0)
 	defer plain.srv.Close()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -461,31 +579,15 @@ func TestHandler_VaultClientGoneIsNoFallback(t *testing.T) {
 	r := archiveRequest(ctx, "x.zip")
 	r.Header.Set("X-Path", "/T~v")
 	r.Header.Set("X-Origin-Path", "/T")
-	newTestWeb(&upstream{srv: u.srv}, filesNamed("T/a-100", "T/b-50")).ServeHTTP(httptest.NewRecorder(), r)
+	modWeb(u, filesNamed("T/a-100", "T/b-50")).ServeHTTP(httptest.NewRecorder(), r)
 	reqs, _ := u.take()
 	if got := fallbacks("4xx") + fallbacks("5xx") + fallbacks("error") - counted; got != 0 {
-		t.Errorf("vault_fallbacks_total +%v, want +0", got)
+		t.Errorf("source_mods_fallbacks_total +%v, want +0", got)
 	}
 	if w := warnings(hook); len(w) != 0 {
 		t.Errorf("warnings %v, want none", w)
 	}
-	if slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, "GET") && !strings.Contains(r, "~v/") }) {
+	if slices.ContainsFunc(reqs, func(r string) bool { return strings.HasPrefix(r, "GET") && !modded(r) }) {
 		t.Errorf("upstream saw a plain GET: %q", reqs)
-	}
-}
-
-// plainURL undoes fileURL's ~v, and finds none where fileURL put none.
-func TestPlainURL(t *testing.T) {
-	for _, base := range []string{"http://thp", "http://h/p~v"} {
-		for _, p := range []string{"s-70", "T/a-100", "T/d #1%/c #%-30", "T/q?r/s&t=u#v", "T/x~y-20", "T/x~v/y", "~v", "T~v/f"} {
-			v := fileURL(base, "deadbeef", p, true, "tok", "k")
-			want := fileURL(base, "deadbeef", p, false, "tok", "k")
-			if got, ok := plainURL(v); got != want || ok != (v != want) {
-				t.Errorf("plainURL(%q) = %q, %v; want %q, %v", v, got, ok, want, v != want)
-			}
-		}
-	}
-	if got, ok := plainURL("x"); got != "x" || ok {
-		t.Errorf("plainURL(%q) = %q, %v", "x", got, ok)
 	}
 }

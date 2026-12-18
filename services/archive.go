@@ -99,68 +99,69 @@ func matchesAny(path string, selected []string, prefixes []string) bool {
 }
 
 // fileURL builds the authorized proxy URL a writer fetches file content from.
-// With vault (rest-api's ~v~arch, see ServeHTTP) the file is read through
-// thp's ~v mod, named after it by its base name as rest-api names a file's
-// ~v. A path with "~" is read without it, as rest-api leaves such a file
-// without ~v: thp takes a "~x" segment for a mod.
-func fileURL(baseURL string, infoHash string, path string, vault bool, token string, apiKey string) string {
-	suffix := ""
-	if vault && !strings.Contains(path, "~") {
-		suffix = "~v/" + url.PathEscape(path[strings.LastIndex(path, "/")+1:])
-	}
-	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + suffix + "?download=true&token=" + token + "&api-key=" + apiKey
+// A request's source mods are added by its fetcher (sourceMods), so this is
+// always the plain read, the one a fallback makes.
+func fileURL(baseURL string, infoHash string, path string, token string, apiKey string) string {
+	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + "?download=true&token=" + token + "&api-key=" + apiKey
 }
 
-// plainURL is the URL fileURL builds without ~v for the file of a read
-// through ~v; ok is false for a URL it built without ~v. An escaped path
-// holds no "/" or "?", so the path's last "/" is the one of the suffix's
-// "~v/" or, without a suffix, the one after the info hash, which is hex.
-func plainURL(u string) (plain string, ok bool) {
-	p, _, _ := strings.Cut(u, "?")
-	i := strings.LastIndex(p, "/")
-	if i < 0 || !strings.HasSuffix(p[:i], "~v") {
-		return u, false
-	}
-	return p[:i-2] + u[len(p):], true
-}
-
-// vaultReads is one ~v~arch request's way back to the seeder. When Vault
-// does not answer with its copy, the mod sends the read back to thp, which
-// reads the file from itself as an external caller: a session-limiter slot
-// and the viewer's bucket per file, and 429 past five big files. A read
-// through ~v that fails before its first byte (an error status or no answer)
-// is therefore made once more without ~v, with the same range, as an
-// archive without ~v reads it; from then on every read of the request goes
-// without ~v at once. A read the client's leaving cut is not retried. nil:
-// the request reads without ~v.
-type vaultReads struct {
+// sourceMods is one request's source mods (requestMods) and its way back to
+// plain reads. Each read of a file goes through the mods first. When a mod
+// does not answer with the file itself (Vault's ~v without a copy sends the
+// read back to thp, which reads the file from itself as an external caller:
+// a session-limiter slot and the viewer's bucket per file, and 429 past five
+// big files), a read through the mods that fails before its first byte (an
+// error status or no answer) is made once more plainly, with the same range,
+// as an archive without mods reads it; from then on every read of the
+// request goes plainly at once. A read the client's leaving cut is not
+// retried. nil: the request has no mods.
+//
+// The mods are added here and not by fileURL: appended raw, they cannot be
+// told apart from a file's own name (fileURL of "a" with "~v" is that of a
+// file named "a~v"), so the plain read is the URL the fetcher was asked for.
+type sourceMods struct {
+	mods string
 	// plain is set by the first fallback; prefetches read it concurrently.
 	plain atomic.Bool
 }
 
-// wrap puts the fallback over base, which reads the request's files; a nil
-// v returns base.
-func (v *vaultReads) wrap(base fetch.Fetcher) fetch.Fetcher {
-	if v == nil {
-		return base
+// url returns the read through the mods of u, a fileURL: the mods right
+// before "?", where thp's parse takes them off the file's path and hands the
+// read to the last one with the path "/". ok is false, and u unchanged, for
+// a nil m and for a file whose path has "~": thp takes a "~x" in it for a mod
+// (rest-api reads such a file without ~v too). PathEscape keeps "~" and
+// escapes "/" and "?", so the escaped path is u's last segment, whole.
+func (m *sourceMods) url(u string) (string, bool) {
+	if m == nil {
+		return u, false
 	}
-	return vaultFetcher{v, base}
+	p, _, _ := strings.Cut(u, "?")
+	if strings.Contains(p[strings.LastIndex(p, "/")+1:], "~") {
+		return u, false
+	}
+	return p + m.mods + u[len(p):], true
 }
 
-type vaultFetcher struct {
-	*vaultReads
+// wrap puts the mods over base, which reads the request's files; a nil m
+// returns base.
+func (m *sourceMods) wrap(base fetch.Fetcher) fetch.Fetcher {
+	if m == nil {
+		return base
+	}
+	return modFetcher{m, base}
+}
+
+type modFetcher struct {
+	*sourceMods
 	base fetch.Fetcher
 }
 
-func (f vaultFetcher) Fetch(ctx context.Context, u string, begin, end int64) (io.ReadCloser, error) {
-	plain, ok := plainURL(u)
-	if !ok {
+func (f modFetcher) Fetch(ctx context.Context, u string, begin, end int64) (io.ReadCloser, error) {
+	modded, ok := f.url(u)
+	if !ok || f.plain.Load() {
 		return f.base.Fetch(ctx, u, begin, end)
 	}
-	if f.plain.Load() {
-		return f.base.Fetch(ctx, plain, begin, end)
-	}
-	body, err := f.base.Fetch(ctx, u, begin, end)
+	body, err := f.base.Fetch(ctx, modded, begin, end)
 	if err == nil || ctx.Err() != nil {
 		return body, err
 	}
@@ -170,10 +171,10 @@ func (f vaultFetcher) Fetch(ctx context.Context, u string, begin, end int64) (io
 	if errors.As(err, &fe) && fe.Status != 0 {
 		status, class = strconv.Itoa(fe.Status), strconv.Itoa(fe.Status/100)+"xx"
 	}
-	vaultFallbacks.WithLabelValues(class).Inc()
+	sourceModsFallbacks.WithLabelValues(class).Inc()
 	// The status alone: the URL names the file and carries the token.
-	log.WithField("status", status).Warn("read through ~v failed, reading from the seeder")
-	return f.base.Fetch(ctx, plain, begin, end)
+	log.WithField("status", status).Warn("read through the source mods failed, reading without them")
+	return f.base.Fetch(ctx, u, begin, end)
 }
 
 // folderWalker emits every parent folder of the files it sees exactly once,

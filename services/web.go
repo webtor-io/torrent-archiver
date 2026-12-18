@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -42,6 +43,9 @@ type Web struct {
 	// gs drains in-flight requests on Close, up to WEB_SHUTDOWN_TIMEOUT,
 	// instead of dropping them with the listener.
 	gs *cs.GracefulServer
+	// allowedMods is ARCHIVE_SOURCE_MODS: the mods an archive's files may
+	// be read through (requestMods).
+	allowedMods []string
 }
 
 const (
@@ -50,9 +54,14 @@ const (
 	apiKeyFlag          = "api-key"
 	apiSecretFlag       = "api-secret"
 	torrentProxyUrlFlag = "proxy-url"
+	sourceModsFlag      = "archive-source-mods"
 )
 
-func NewWeb(c *cli.Context, ts *TorrentStore, cl *http.Client, crcs *CRCStore) *Web {
+func NewWeb(c *cli.Context, ts *TorrentStore, cl *http.Client, crcs *CRCStore) (*Web, error) {
+	mods, err := parseSourceMods(c.String(sourceModsFlag))
+	if err != nil {
+		return nil, err
+	}
 	return &Web{
 		host:            c.String(webHostFlag),
 		port:            c.Int(webPortFlag),
@@ -65,7 +74,59 @@ func NewWeb(c *cli.Context, ts *TorrentStore, cl *http.Client, crcs *CRCStore) *
 		prefetch:        PrefetchConfigFromCLI(c),
 		refusals:        newRefusals(refusalTTL, refusalCap),
 		gs:              cs.NewGracefulServer(cs.ShutdownTimeout(c)),
+		allowedMods:     mods,
+	}, nil
+}
+
+// modNameRe is a mod name as thp's services.yaml keys them, every one of
+// which it matches: no ":extra", no "/path", and raw-safe in a URL path.
+var modNameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// parseSourceMods reads ARCHIVE_SOURCE_MODS, comma-separated mod names. A
+// name that is not one stops the start: passed on as is, "v:1" would be
+// thp's ~v with an extra, and an empty name would let "~~v" through.
+func parseSourceMods(v string) ([]string, error) {
+	if v == "" {
+		return nil, nil
 	}
+	names := strings.Split(v, ",")
+	for _, n := range names {
+		if !modNameRe.MatchString(n) {
+			return nil, errors.Errorf("%s: %q is not a mod name (a-z, 0-9, -)", sourceModsFlag, n)
+		}
+	}
+	return names, nil
+}
+
+// requestMods returns the source mods of a request: the mods thp strips
+// from X-Origin-Path only, which every file of the archive is then read
+// through. X-Path must be X-Origin-Path followed by one or more "~<name>",
+// each name in allowed; anything else has none and reads as without mods,
+// never a 400. Raw headers: X-Origin-Path defaults to "/" only afterwards.
+// rest-api puts thp's ~v (Vault's mod, url-import P3) right before ~arch
+// for a directory of a torrent Vault holds whole: <dir>~v~arch.
+//
+// An allowlist, not any mod thp knows: a mod is a service the read is
+// handed to, and a crafted <dir>~hls~arch would have the archiver start
+// transcoding every file of the directory internally, past thp's session
+// limiter. Only mods that return a file's bytes unchanged may be listed.
+//
+// A "~<name>" inside the directory's path is no mod here (it is not at the
+// end of X-Path), but a directory whose own name ends with one is: thp
+// parses /<id>/D~v~arch/... to the same pair as D's ~v~arch (and archives
+// D, its X-Origin-Path), so the two cannot be told apart.
+func requestMods(xPath, xOrigin string, allowed []string) string {
+	rest, ok := strings.CutPrefix(xPath, xOrigin)
+	names := strings.Split(rest, "~")
+	if !ok || names[0] != "" {
+		return ""
+	}
+	for _, n := range names[1:] {
+		if !slices.Contains(allowed, n) {
+			return ""
+		}
+	}
+	return rest
 }
 
 func RegisterWebFlags(f []cli.Flag) []cli.Flag {
@@ -97,6 +158,11 @@ func RegisterWebFlags(f []cli.Flag) []cli.Flag {
 			Usage:  "torrent proxy url",
 			EnvVar: "TORRENT_PROXY_URL",
 		},
+		cli.StringFlag{
+			Name:   sourceModsFlag,
+			Usage:  "comma-separated thp mods an archive's files may be read through when the request names them right before ~arch; only mods that return a file's bytes unchanged (default: none)",
+			EnvVar: "ARCHIVE_SOURCE_MODS",
+		},
 	)
 }
 
@@ -112,8 +178,8 @@ const (
 )
 
 // probeTimeout caps the silence each of the probe's reads adds before the
-// status line: one read, or with vault a read through ~v that failed and
-// its plain retry, up to twice it. Past it the archive starts as it did
+// status line: one read, or with source mods a read through them that
+// failed and its plain retry, up to twice it. Past it the archive starts as it did
 // before there was a probe. A var for the test.
 var probeTimeout = 5 * time.Second
 
@@ -144,19 +210,22 @@ func newRefusals(ttl time.Duration, capacity int) *lazymap.LazyMap[int] {
 // touches no upstream. Its GET is probed anyway; an entry expiring between
 // Status and Get costs one probe.
 //
-// With vault, a probe through ~v that fails is made again without it, and
-// the plain answer decides (vaultReads).
-func (s *Web) refusal(ctx context.Context, z Archive, vault *vaultReads, begin, end int64, head bool) int {
+// With source mods, the answer is kept under the read through them, which
+// is asked first: Vault's copy may be served where the seeder refuses. A
+// probe through the mods that fails is made again without them, and the
+// plain answer decides (sourceMods).
+func (s *Web) refusal(ctx context.Context, z Archive, mods *sourceMods, begin, end int64, head bool) int {
 	fr := z.firstRead(ctx, begin, end)
 	if fr == nil {
 		return 0
 	}
+	key, _ := mods.url(fr.url)
 	if head {
-		if st, ok := s.refusals.Status(fr.url); !ok || st != lazymap.Done {
+		if st, ok := s.refusals.Status(key); !ok || st != lazymap.Done {
 			return 0
 		}
 	}
-	code, _ := s.refusals.Get(fr.url, func() (int, error) { return s.probe(vault, fr) })
+	code, _ := s.refusals.Get(key, func() (int, error) { return s.probe(mods, fr) })
 	return code
 }
 
@@ -164,8 +233,8 @@ func (s *Web) refusal(ctx context.Context, z Archive, vault *vaultReads, begin, 
 // of the GET Write would send, answered without a body and without waiting
 // for the swarm. Off the request's context: concurrent requests for the
 // same URL share it, and the one that started it may leave first.
-func (s *Web) probe(vault *vaultReads, fr *firstRead) (int, error) {
-	body, err := vault.wrap(probeHEAD{s.cl}).Fetch(context.Background(), fr.url, fr.begin, fr.end)
+func (s *Web) probe(mods *sourceMods, fr *firstRead) (int, error) {
+	body, err := mods.wrap(probeHEAD{s.cl}).Fetch(context.Background(), fr.url, fr.begin, fr.end)
 	if err == nil {
 		_ = body.Close()
 		refusalProbes.WithLabelValues(probeOK).Inc()
@@ -188,8 +257,9 @@ func (s *Web) probe(vault *vaultReads, fr *firstRead) (int, error) {
 }
 
 // probeHEAD is the probe's read: a HEAD with probeTimeout of its own, so a
-// read through ~v that fails late (thp's limiter holds its 429 for seconds)
-// or not at all leaves its plain retry, which then decides, a whole one.
+// read through the source mods that fails late (thp's limiter holds its 429
+// for seconds) or not at all leaves its plain retry, which then decides, a
+// whole one.
 type probeHEAD struct{ cl *http.Client }
 
 func (p probeHEAD) Fetch(ctx context.Context, url string, begin, end int64) (io.ReadCloser, error) {
@@ -329,17 +399,12 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	// rest-api puts ~v right before ~arch on a directory of a torrent Vault
-	// holds whole, and thp strips it from X-Origin-Path only: X-Path is
-	// X-Origin-Path + "~v". Then every file is read through the mod
-	// (fileURL). Equality of the raw headers, not a search: a "~v" inside
-	// the directory's path does not turn it on. A directory whose own name
-	// ends with "~v" does: thp parses /<id>/T~v~arch/... to the same pair as
-	// T's ~v~arch (and archives T, its X-Origin-Path), so the two cannot be
-	// told apart here. A read the mod fails goes to the seeder (vaultReads).
-	var vault *vaultReads
-	if r.Header.Get("X-Path") == r.Header.Get("X-Origin-Path")+"~v" {
-		vault = &vaultReads{}
+	// Before X-Origin-Path's default (requestMods). A read the mods fail is
+	// made plainly (sourceMods).
+	var mods *sourceMods
+	m := requestMods(r.Header.Get("X-Path"), r.Header.Get("X-Origin-Path"), s.allowedMods)
+	if m != "" {
+		mods = &sourceMods{mods: m}
 	}
 	path := r.Header.Get("X-Origin-Path")
 	if path == "" {
@@ -382,7 +447,7 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	name := filepath.Base(r.URL.Path)
 	format := archiveFormat(name)
-	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d vault=%t", infoHash, path, name, len(selected), vault != nil)
+	log.Infof("got request with infoHash=%s path=%s name=%s selected=%d mods=%q", infoHash, path, name, len(selected), m)
 
 	// From here the request is an archive attempt and is accounted
 	// for: the gauge spans the store lookup and Size as well, since
@@ -413,11 +478,11 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var z Archive
 	if format == formatTar {
-		t := NewTar(s.cl, files, infoHash, path, baseURL, token, apiKey, vault)
+		t := NewTar(s.cl, files, infoHash, path, baseURL, token, apiKey, mods)
 		t.SetPrefetch(s.prefetch)
 		z = t
 	} else {
-		zp := NewZip(s.cl, files, infoHash, path, baseURL, token, apiKey, vault, s.crcs)
+		zp := NewZip(s.cl, files, infoHash, path, baseURL, token, apiKey, mods, s.crcs)
 		zp.SetPrefetch(s.prefetch)
 		z = zp
 	}
@@ -438,7 +503,7 @@ func (s *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// it sent 206 and the first entry's header, failed on the first file,
 	// and a download manager retried every range at once.
 	if status != http.StatusRequestedRangeNotSatisfiable {
-		if code := s.refusal(r.Context(), z, vault, begin, end, r.Method == http.MethodHead); code != 0 {
+		if code := s.refusal(r.Context(), z, mods, begin, end, r.Method == http.MethodHead); code != 0 {
 			archivesRefused.WithLabelValues(strconv.Itoa(code)).Inc()
 			http.Error(w, http.StatusText(code), code)
 			return
