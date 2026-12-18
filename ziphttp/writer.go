@@ -573,7 +573,7 @@ func (w *Writer) fetchCRCGap(ctx context.Context, h *FileHeader, off int64, begi
 	// An upstream that ignored Range (200 with the whole file) or cut the
 	// body short would corrupt the anchor; only the exact gap length counts.
 	if n != begin-off {
-		return 0, errors.Errorf("crc gap fetch length mismatch for url=%v want=%d got=%d", h.URL, begin-off, n)
+		return 0, errors.Errorf("crc gap fetch length mismatch for url=%v want=%d got=%d", fetch.Redact(h.URL), begin-off, n)
 	}
 	return t.state, nil
 }

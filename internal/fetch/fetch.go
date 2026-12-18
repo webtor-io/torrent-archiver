@@ -51,7 +51,8 @@ func (h HTTP) Fetch(ctx context.Context, url string, begin, end int64) (io.ReadC
 	}
 	req, err := http.NewRequestWithContext(ctx, cmp.Or(h.Method, http.MethodGet), url, nil)
 	if err != nil {
-		return nil, err
+		// A *url.Error too: a token with a control byte fails the parse.
+		return nil, redactURLError(err)
 	}
 	if begin != 0 || end != -1 {
 		if end == -1 {
@@ -62,13 +63,7 @@ func (h HTTP) Fetch(ctx context.Context, url string, begin, end int64) (io.ReadC
 	}
 	res, err := cl.Do(req)
 	if err != nil {
-		// *url.Error quotes the whole URL, and the archiver logs every
-		// failed fetch, client hang-ups included.
-		var ue *neturl.Error
-		if errors.As(err, &ue) {
-			ue.URL = Redact(ue.URL)
-		}
-		return nil, &Error{Err: err}
+		return nil, &Error{Err: redactURLError(err)}
 	}
 	if res.StatusCode >= 300 {
 		_ = res.Body.Close()
@@ -96,6 +91,16 @@ func (b body) Read(p []byte) (int, error) {
 func Redact(url string) string {
 	url, _, _ = strings.Cut(url, "?")
 	return url
+}
+
+// redactURLError redacts the URL a *url.Error quotes whole: the archiver
+// logs every failed fetch, client hang-ups included.
+func redactURLError(err error) error {
+	var ue *neturl.Error
+	if errors.As(err, &ue) {
+		ue.URL = Redact(ue.URL)
+	}
+	return err
 }
 
 // Whole reports whether the window denotes the entire file of the given

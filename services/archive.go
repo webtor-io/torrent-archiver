@@ -5,7 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
+
+	log "github.com/sirupsen/logrus"
+
+	"github.com/webtor-io/torrent-archiver/internal/fetch"
 )
 
 // Archive is a deterministic, range-addressable archive stream: Size is
@@ -93,8 +99,82 @@ func matchesAny(path string, selected []string, prefixes []string) bool {
 }
 
 // fileURL builds the authorized proxy URL a writer fetches file content from.
-func fileURL(baseURL string, infoHash string, path string, suffix string, token string, apiKey string) string {
-	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + suffix + "?download=true&token=" + token + "&api-key=" + apiKey
+// A request's source mods are added by its fetcher (sourceMods), so this is
+// always the plain read, the one a fallback makes.
+func fileURL(baseURL string, infoHash string, path string, token string, apiKey string) string {
+	return baseURL + "/" + infoHash + "/" + url.PathEscape(path) + "?download=true&token=" + token + "&api-key=" + apiKey
+}
+
+// sourceMods is one request's source mods (requestMods) and its way back to
+// plain reads. Each read of a file goes through the mods first. When a mod
+// does not answer with the file itself (Vault's ~v without a copy sends the
+// read back to thp, which reads the file from itself as an external caller:
+// a session-limiter slot and the viewer's bucket per file, and 429 past five
+// big files), a read through the mods that fails before its first byte (an
+// error status or no answer) is made once more plainly, with the same range,
+// as an archive without mods reads it; from then on every read of the
+// request goes plainly at once. A read the client's leaving cut is not
+// retried. nil: the request has no mods.
+//
+// The mods are added here and not by fileURL: appended raw, they cannot be
+// told apart from a file's own name (fileURL of "a" with "~v" is that of a
+// file named "a~v"), so the plain read is the URL the fetcher was asked for.
+type sourceMods struct {
+	mods string
+	// plain is set by the first fallback; prefetches read it concurrently.
+	plain atomic.Bool
+}
+
+// url returns the read through the mods of u, a fileURL: the mods right
+// before "?", where thp's parse takes them off the file's path and hands the
+// read to the last one with the path "/". ok is false, and u unchanged, for
+// a nil m and for a file whose path has "~": thp takes a "~x" in it for a mod
+// (rest-api reads such a file without ~v too). PathEscape keeps "~" and
+// escapes "/" and "?", so the escaped path is u's last segment, whole.
+func (m *sourceMods) url(u string) (string, bool) {
+	if m == nil {
+		return u, false
+	}
+	p, _, _ := strings.Cut(u, "?")
+	if strings.Contains(p[strings.LastIndex(p, "/")+1:], "~") {
+		return u, false
+	}
+	return p + m.mods + u[len(p):], true
+}
+
+// wrap puts the mods over base, which reads the request's files; a nil m
+// returns base.
+func (m *sourceMods) wrap(base fetch.Fetcher) fetch.Fetcher {
+	if m == nil {
+		return base
+	}
+	return modFetcher{m, base}
+}
+
+type modFetcher struct {
+	*sourceMods
+	base fetch.Fetcher
+}
+
+func (f modFetcher) Fetch(ctx context.Context, u string, begin, end int64) (io.ReadCloser, error) {
+	modded, ok := f.url(u)
+	if !ok || f.plain.Load() {
+		return f.base.Fetch(ctx, u, begin, end)
+	}
+	body, err := f.base.Fetch(ctx, modded, begin, end)
+	if err == nil || ctx.Err() != nil {
+		return body, err
+	}
+	f.plain.Store(true)
+	status, class := fetchError, fetchError
+	var fe *fetch.Error
+	if errors.As(err, &fe) && fe.Status != 0 {
+		status, class = strconv.Itoa(fe.Status), strconv.Itoa(fe.Status/100)+"xx"
+	}
+	sourceModsFallbacks.WithLabelValues(class).Inc()
+	// The status alone: the URL names the file and carries the token.
+	log.WithField("status", status).Warn("read through the source mods failed, reading without them")
+	return f.base.Fetch(ctx, u, begin, end)
 }
 
 // folderWalker emits every parent folder of the files it sees exactly once,
