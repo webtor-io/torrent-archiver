@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,12 +105,23 @@ func runServer() *httptest.Server {
 	}))
 }
 
+var zeros [1 << 20]byte
+
+// sparseFile leaves runs of zeros as holes, so a 5 GB archive takes neither
+// memory nor disk.
+type sparseFile struct{ *os.File }
+
+func (f sparseFile) Write(p []byte) (int, error) {
+	if len(p) <= len(zeros) && bytes.Equal(p, zeros[:len(p)]) {
+		_, err := f.Seek(int64(len(p)), io.SeekCurrent)
+		return len(p), err
+	}
+	return f.File.Write(p)
+}
+
 func runGBServer(size int) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		var f = make([]byte, 1024*1024)
-		for i := 0; i < len(f); i++ {
-			f[i] = 1
-		}
+		f := zeros[:]
 		for i := 0; i < size*1024; i++ {
 			rw.Write(f)
 		}
@@ -152,10 +164,14 @@ func TestWriteWithOffset34(t *testing.T) {
 
 func Test5GBZipping(t *testing.T) {
 	size := 5
-	var buf bytes.Buffer
+	tmp, err := os.Create(filepath.Join(t.TempDir(), "5GB.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
 	s := runGBServer(size)
 	defer s.Close()
-	zw := ziphttp.NewWriter(&buf, 0, -1, s.Client(), nil)
+	zw := ziphttp.NewWriter(sparseFile{tmp}, 0, -1, s.Client(), nil)
 	header := &ziphttp.FileHeader{
 		Name:               fmt.Sprintf("%vGB", size),
 		URL:                s.URL,
@@ -164,12 +180,16 @@ func Test5GBZipping(t *testing.T) {
 	header.SetMode(os.FileMode(int(0644)))
 	zw.CreateHeader(context.Background(), header)
 	zw.Close()
-	// f, _ := os.Create(fmt.Sprintf("%vGB.zip", size))
-	// f.Write(buf.Bytes())
-	len := int64(len(buf.Bytes()))
-	r, err := ziphttp.NewReader(bytes.NewReader(buf.Bytes()), len)
+	n, err := tmp.Seek(0, io.SeekCurrent)
 	if err != nil {
-		log.Fatal(err)
+		t.Fatal(err)
+	}
+	if n <= int64(header.UncompressedSize64) {
+		t.Fatalf("the archive is %d bytes, less than its file", n)
+	}
+	r, err := ziphttp.NewReader(tmp, n)
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, f := range r.File {
 		_, err := f.Open()

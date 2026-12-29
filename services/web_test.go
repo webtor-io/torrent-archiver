@@ -821,6 +821,10 @@ func TestHandler_RefusalMemoryIsBounded(t *testing.T) {
 // Archives upstream serves are byte-for-byte what they were before the
 // probe: these digests were produced by the handler before it existed.
 func TestHandler_OpenArchiveBytesUnchanged(t *testing.T) {
+	// zip stores local time, and the digests were taken at UTC-8.
+	local := time.Local
+	time.Local = time.FixedZone("", -8*60*60)
+	defer func() { time.Local = local }()
 	names := []string{"T/a-700", "T/d/b-40", "T/d/c-9000", "T/e-0", "T/f-1200", "T/g/h-300"}
 	cases := []struct {
 		format, rng string
